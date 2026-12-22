@@ -15,7 +15,7 @@
 #define MVC2_FIGHTER_SLOT(player, member) ((member) * 2 + (player))   /* player 0/1, member 0-2 of the team */
 
 /* Fields (offsets into a structure). */
-#define MVC2_F_POINT     0x000   /* u8: 1 for the fighter on screen (point) */
+#define MVC2_F_POINT     0x000   /* u8: 1 for a fighter on screen: the point, and a partner while it assists */
 #define MVC2_F_CHAR      0x001   /* u8: character, MVC2_CHAR_* below */
 #define MVC2_F_SIDE      0x002   /* u8: 0 player 1, 1 player 2 */
 #define MVC2_F_X         0x034   /* float: stage position, grows to the right */
@@ -28,6 +28,8 @@
 #define MVC2_F_STUN      0x1F6   /* u8: frames left of being hit or knocked down (counts down in MVC2_ST_HIT) */
 #define MVC2_F_HEALTH    0x434   /* s32: 0-144 */
 #define MVC2_F_RED       0x438   /* s32: red (recoverable) health, 0-144 */
+#define MVC2_F_ORDER     0x425   /* u8: place in the team's rotation: 0 point, 1 the left trigger's partner (assist 1),
+                                  * 2 the right trigger's; a knocked-out fighter moves to the end (mvc2_teams.c) */
 
 #define MVC2_HEALTH_MAX  144
 
@@ -62,6 +64,7 @@ enum {
 #define MVC2_GAME_MODE   0x005E9184u
 #define MVC2_FIGHT_ON    0x005FA260u   /* u8: 1 from a fight's start (intro included) to its end, on every stage */
 #define MVC2_TIMER       0x005F8F00u   /* u8: the round timer as shown (99 down; one step every 96 frames) */
+#define MVC2_SELECT_PICKS 0x005C9DC2u /* u8 per side: bits 0-2 character picked, 4-6 assist type picked */
 
 typedef struct {
     int point, character, side, facing, state, prev_state, stun, health, red;

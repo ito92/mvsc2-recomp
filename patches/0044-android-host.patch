@@ -1,0 +1,186 @@
+diff --git a/src/d3d/CMakeLists.txt b/src/d3d/CMakeLists.txt
+index bb42c28..5219806 100644
+--- a/src/d3d/CMakeLists.txt
++++ b/src/d3d/CMakeLists.txt
+@@ -17,6 +17,11 @@ if(WIN32)
+     # Offline smoke test for the pure format layer (no D3D11 device needed).
+     add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../../tests/d3d8_smoke
+                      ${CMAKE_CURRENT_BINARY_DIR}/d3d8_smoke)
++elseif(ANDROID)
++    # Android: no desktop OpenGL or libepoxy. Titles that draw through the NV2A executor (and a game's own back end)
++    # need only the two entry points d3d8_null.c keeps.
++    add_library(xbox_d3d8 STATIC d3d8_null.c)
++    target_link_libraries(xbox_d3d8 PUBLIC platform)
+ else()
+     add_library(xbox_d3d8 STATIC
+         d3d8_gl.c
+diff --git a/src/d3d/d3d8_null.c b/src/d3d/d3d8_null.c
+new file mode 100644
+index 0000000..2e899e9
+--- /dev/null
++++ b/src/d3d/d3d8_null.c
+@@ -0,0 +1,13 @@
++/*
++ * The D3D8 layer on hosts with no desktop OpenGL (Android): no device. A title that draws through the NV2A pushbuffer
++ * executor never needs one; the executor's D3D hooks see NULL and step aside (nv2a_pgraph_d3d11.c).
++ */
++#include "d3d8_xbox.h"
++
++volatile int g_suppress_present = 0;
++
++IDirect3DDevice8 *xbox_GetD3DDevice(void) { return NULL; }
++IDirect3DDevice8 *d3d8_GetDevice(void) { return NULL; }
++IDirect3D8 *xbox_Direct3DCreate8(UINT SDKVersion) { (void)SDKVersion; return NULL; }
++void d3d8_PresentFrame(void) { }
++void xbox_D3D8SetWindowTitle(const char *title) { (void)title; }
+diff --git a/src/kernel/CMakeLists.txt b/src/kernel/CMakeLists.txt
+index db45d05..1686d65 100644
+--- a/src/kernel/CMakeLists.txt
++++ b/src/kernel/CMakeLists.txt
+@@ -48,9 +48,13 @@ if(WIN32)
+     # include path that "platform/xbox_winnt.h" resolves against.
+     target_link_libraries(xbox_kernel PUBLIC platform kernel32 bcrypt)
+ else()
+-    # Linux: platform layer (POSIX host primitives) + OpenSSL for crypto.
+-    find_package(OpenSSL REQUIRED)
+-    target_link_libraries(xbox_kernel PUBLIC platform OpenSSL::Crypto)
++    # Linux: platform layer (POSIX host primitives). kernel_crypto.c carries its own SHA-1, RC4 and HMAC, so OpenSSL
++    # is only linked where it is found (Android has none).
++    find_package(OpenSSL QUIET)
++    target_link_libraries(xbox_kernel PUBLIC platform)
++    if(OpenSSL_FOUND)
++        target_link_libraries(xbox_kernel PUBLIC OpenSSL::Crypto)
++    endif()
+ endif()
+ 
+ if(MSVC)
+diff --git a/src/kernel/kernel_thread.c b/src/kernel/kernel_thread.c
+index 4921074..8d4f883 100644
+--- a/src/kernel/kernel_thread.c
++++ b/src/kernel/kernel_thread.c
+@@ -605,6 +605,31 @@ DWORD_PTR xbox_GuestCpuMask(void)
+                         " may use (mask %#lx); taking the lowest\n", mode,
+                 (unsigned long)proc);
+     }
++#if defined(__linux__)
++    /* Phones and other big.LITTLE hosts number their small cores first, so
++     * the lowest core is one of the slowest. Take the fastest allowed one
++     * instead (highest cpuinfo_max_freq; the lowest of equals). */
++    {
++        static DWORD_PTR best_mask;
++        if (!best_mask) {
++            long best = -1;
++            int n;
++            for (n = 0; n < (int)(8 * sizeof proc); n++) {
++                char path[96];
++                FILE *f;
++                long khz = -1;
++                if (!(proc & ((DWORD_PTR)1 << n))) continue;
++                snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", n);
++                if ((f = fopen(path, "r")) != NULL) {
++                    if (fscanf(f, "%ld", &khz) != 1) khz = -1;
++                    fclose(f);
++                }
++                if (khz > best) { best = khz; best_mask = (DWORD_PTR)1 << n; }
++            }
++        }
++        if (best_mask) return best_mask;
++    }
++#endif
+     /* The lowest core the process may use: fixed, so every thread lands
+      * on the same one whatever core it was created from. */
+     return proc & (DWORD_PTR)(-(intptr_t)proc);
+diff --git a/src/kernel/xbox_memory_layout.c b/src/kernel/xbox_memory_layout.c
+index 4584d7f..ac17ffd 100644
+--- a/src/kernel/xbox_memory_layout.c
++++ b/src/kernel/xbox_memory_layout.c
+@@ -2748,6 +2748,13 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
+             g_span_size = (size_t)1 << 32;
+             g_span_whole_window = 1;
+         }
++#if defined(__ANDROID__)
++        /* Android always: its loader and allocators fill the host range right above a span of RAM and mirrors, so
++         * the contiguous window, the tiled aperture and the register apertures all failed there (ENOMEM). Holding
++         * the whole 4 GB window, and carving each window out of it, keeps them ours. */
++        g_span_size = (size_t)1 << 32;
++        g_span_whole_window = 1;
++#endif
+         g_span_base = VirtualAlloc(NULL, g_span_size, MEM_RESERVE, PAGE_NOACCESS);
+         if (g_span_base) {
+             VirtualFree(g_span_base, g_memory_size, MEM_RELEASE);
+diff --git a/src/platform/win32_compat.c b/src/platform/win32_compat.c
+index ae8e8f6..179a85f 100644
+--- a/src/platform/win32_compat.c
++++ b/src/platform/win32_compat.c
+@@ -29,6 +29,13 @@
+ #include <sched.h>
+ #include <fenv.h>
+ #include <sys/mman.h>
++#if defined(__ANDROID__)
++#include <fcntl.h>
++#include <linux/ashmem.h>
++#include <sys/ioctl.h>
++#include <sys/syscall.h>
++#include <unistd.h>
++#endif
+ #if defined(__APPLE__)
+ #include <sys/sysctl.h>
+ #include <sys/stat.h>
+@@ -36,6 +43,16 @@
+ #include <mach/mach_vm.h>
+ #else
+ #include <sys/sysinfo.h>
++#if defined(__ANDROID__)
++/* Bionic: no pthread_{get,set}affinity_np (the kernel calls on the thread's id do the same), no pthread_cancel (a
++ * terminated thread is only marked exited; nothing in the runtime relies on it stopping), no explicit_bzero. */
++#include <sched.h>
++#define pthread_setaffinity_np(th, sz, set) (sched_setaffinity(pthread_gettid_np(th), (sz), (set)) ? errno : 0)
++#define pthread_getaffinity_np(th, sz, set) (sched_getaffinity(pthread_gettid_np(th), (sz), (set)) ? errno : 0)
++#define pthread_cancel(th) ((void)(th), 0)
++static void android_explicit_bzero(void *p, size_t n) { volatile unsigned char *q = (volatile unsigned char *)p; while (n--) *q++ = 0; }
++#define explicit_bzero android_explicit_bzero
++#endif
+ #endif
+ 
+ /* ===================================================================== */
+@@ -1744,6 +1761,9 @@ static int anon_map_fd(const char *name)
+     int fd = shm_open(shm_name, O_CREAT | O_RDWR | O_EXCL, 0600);
+     if (fd >= 0) shm_unlink(shm_name);
+     return fd;
++#elif defined(__ANDROID__) && __ANDROID_API__ < 30
++    /* Bionic has memfd_create from API 30; the system call is older (Linux 3.17). */
++    return (int)syscall(__NR_memfd_create, name ? name : "xbox_map", 0);
+ #else
+     return memfd_create(name ? name : "xbox_map", 0);
+ #endif
+@@ -1757,12 +1777,30 @@ HANDLE CreateFileMappingA(HANDLE file, LPSECURITY_ATTRIBUTES sa, DWORD protect,
+     if (size == 0) { SetLastError(ERROR_INVALID_PARAMETER); return NULL; }
+ 
+     int fd = anon_map_fd(name);
++#if defined(__ANDROID__)
++    /* Kernels before 3.17 (many Android 5-7 devices) have no memfd: ashmem gives the same shared, aliasable memory.
++     * Its size is fixed with an ioctl instead of ftruncate. (Android 10 and later, which keep apps off /dev/ashmem,
++     * all have memfd.) */
++    if (fd < 0) {
++        fd = open("/dev/ashmem", O_RDWR | O_CLOEXEC);
++        if (fd >= 0) {
++            char nm[ASHMEM_NAME_LEN];
++            snprintf(nm, sizeof nm, "%s", name ? name : "xbox_map");
++            ioctl(fd, ASHMEM_SET_NAME, nm);
++            if (ioctl(fd, ASHMEM_SET_SIZE, (size_t)size) < 0) { close(fd); fd = -1; }
++            else goto have_fd;
++        }
++    }
++#endif
+     if (fd < 0) { SetLastError(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+     if (ftruncate(fd, (off_t)size) != 0) {
+         close(fd);
+         SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+         return NULL;
+     }
++#if defined(__ANDROID__)
++have_fd:
++#endif
+ 
+     w32_object *o = obj_alloc(K_FILEMAP);
+     o->fd       = fd;

@@ -1,0 +1,54 @@
+diff --git a/src/kernel/nv2a_pb_exec.c b/src/kernel/nv2a_pb_exec.c
+index e368538..6a3e781 100644
+--- a/src/kernel/nv2a_pb_exec.c
++++ b/src/kernel/nv2a_pb_exec.c
+@@ -793,6 +793,9 @@ static const Nv2aBackend *s_backend;
+  * before the frame it shows; segments of re-simulated frames that the executor reaches after that are drawn as
+  * usual, which costs time but changes nothing on screen. */
+ volatile int xbox_nv2a_skip_draws;
++/* Local presentation cadence, chosen by the executor at a flip boundary. Rollback's guest-thread
++ * switch above is independent, so completing a normal game update cannot cancel a scheduled skip. */
++int xbox_nv2a_skip_frame;
+ /* Called at every flip (FLIP_STALL), after the present; NULL: nothing. */
+ void (*xbox_nv2a_frame_hook)(void);
+ 
+@@ -955,7 +958,7 @@ static void clear_surface(uint32_t param)
+ 
+     /* A back end clears colour and/or depth/stencil itself (flags are the
+      * CLEAR_SURFACE bits: Z 0x1, stencil 0x2, colour 0xF0). */
+-    if (xbox_nv2a_skip_draws)
++    if (xbox_nv2a_skip_draws || xbox_nv2a_skip_frame)
+         return;
+     if (s_backend && s_backend->clear) {
+         Nv2aSurface surf;
+@@ -3377,7 +3380,7 @@ static void draw_primitive(void)
+     uint32_t i;
+ 
+     if (!s_gpu.prim || !s_gpu.idx_count) { g_dbg_dpn++; return; }
+-    if (xbox_nv2a_skip_draws) return;
++    if (xbox_nv2a_skip_draws || xbox_nv2a_skip_frame) return;
+     g_dbg_dp++;
+     s_gpu.draws++;
+     {   /* Was unconditional: ~7,500 lines per 170 s fight run, the bulk of all stderr. */
+@@ -4307,9 +4310,9 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+             uint32_t shown = s_gpu.drawn_offset ? s_gpu.drawn_offset : s_gpu.color_offset;
+             g_nv2a_flip_va = shown ? dma_resolve(shown) : 0;
+         }
+-        if (s_backend && s_backend->flip && !xbox_nv2a_skip_draws)
++        if (s_backend && s_backend->flip && !xbox_nv2a_skip_draws && !xbox_nv2a_skip_frame)
+             s_backend->flip();
+-        if (s_gpu.pitch && !xbox_nv2a_skip_draws) {
++        if (s_gpu.pitch && !xbox_nv2a_skip_draws && !xbox_nv2a_skip_frame) {
+             extern void xbox_FramebufferWindowPresent(uint32_t, uint32_t);
+             uint32_t done = s_gpu.drawn_offset ? s_gpu.drawn_offset
+                                                : s_gpu.color_offset;
+@@ -4322,8 +4325,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
+             }
+         }
+         {
+-            /* Every flip, drawn or skipped: a title's frame skip decides
+-             * here whether the next frame is drawn (xbox_nv2a_skip_draws). */
++            /* Every flip, drawn or skipped: the title may select whether the next frame is drawn. */
+             extern void (*xbox_nv2a_frame_hook)(void);
+             if (xbox_nv2a_frame_hook)
+                 xbox_nv2a_frame_hook();

@@ -54,6 +54,7 @@ static void be32(uint8_t *p, uint32_t v) { p[0] = (uint8_t)(v >> 24); p[1] = (ui
 static uint32_t rbe32(const uint8_t *p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
 static uint32_t rle32(const uint8_t *p) { return (uint32_t)p[3] << 24 | (uint32_t)p[2] << 16 | (uint32_t)p[1] << 8 | p[0]; }
 
+#ifdef _WIN32   /* the players' songs: 16-bit WCHAR paths and the Win32 file API; other hosts play the game's own music */
 static uint8_t *read_all(const WCHAR *path, size_t *size)
 {
     HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
@@ -559,6 +560,7 @@ static void read_toc(const WCHAR *afs)
     for (i = 0; i < n; i++) { s_toc_off[i] = rle32(h + 8 + i * 8); s_toc_size[i] = rle32(h + 12 + i * 8); }
     s_ntoc = n;
 }
+#endif /* _WIN32 */
 
 /* The name of the track playing now (the music archive's last read), with " (YOURS)" for a player's song, in buf;
  * NULL when not known (nothing played yet, or the archive is read from the drive). For the F1 menu. */
@@ -649,6 +651,14 @@ static DWORD WINAPI music_step_test(LPVOID unused)
     return 0;
 }
 
+#ifndef _WIN32
+const char *mvc2_music_now(char *buf, size_t n) { (void)buf; (void)n; return NULL; }
+void mvc2_music_init(const char *game_dir)
+{
+    (void)game_dir;
+    if (getenv("MVC2_MUSIC_STEPTEST")) CloseHandle(CreateThread(NULL, 0, music_step_test, NULL, 0, NULL));
+}
+#else
 const char *mvc2_music_now(char *buf, size_t n)
 {
     extern long long xbox_FileLastRead(const char *path);
@@ -792,3 +802,4 @@ void mvc2_music_init(const char *game_dir)
     }
     fprintf(stderr, "[MUSIC] %d of %u tracks replaced (%lu ms)\n", found, n, GetTickCount() - t0);
 }
+#endif /* _WIN32 */

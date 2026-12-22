@@ -1,0 +1,43 @@
+diff --git a/src/input/xinput_device.c b/src/input/xinput_device.c
+--- a/src/input/xinput_device.c
++++ b/src/input/xinput_device.c
+@@ -899,6 +899,27 @@
+     return rc;
+ }
+ 
++static BYTE controller_trigger(SDL_GameController *controller, SDL_GameControllerAxis axis)
++{
++    Sint16 value = SDL_GameControllerGetAxis(controller, axis);
++#ifdef __ANDROID__
++    /* Some Bluetooth pads advertise empty, centered axes as analog triggers. SDL maps their
++     * zero to half pressure, so the game sees LT/RT held while the pad is idle. Suppress the
++     * centered value only on an axis that initially reported center (or no initial state).
++     * A real trigger that initially reports its released endpoint retains its full range. */
++    if (value >= 14336 && value <= 18432) {
++        SDL_GameControllerButtonBind binding = SDL_GameControllerGetBindForAxis(controller, axis);
++        SDL_Joystick *joystick = SDL_GameControllerGetJoystick(controller);
++        Sint16 initial;
++        if (binding.bindType == SDL_CONTROLLER_BINDTYPE_AXIS &&
++            (!SDL_JoystickGetAxisInitialState(joystick, binding.value.axis, &initial) ||
++             (initial >= -4096 && initial <= 4096)))
++            return 0;
++    }
++#endif
++    return (BYTE)(value >> 7);
++}
++
+ static DWORD get_state_locked(DWORD dwPort, XBOX_INPUT_STATE *pState)
+ {
+     int kb, src = port_source(dwPort, &kb);
+@@ -943,9 +964,9 @@
+ 
+     /* SDL trigger axes are 0..32767 -> Xbox analog button 0..255 */
+     pState->Gamepad.bAnalogButtons[XBOX_BUTTON_LTRIGGER] =
+-        (BYTE)(SDL_GameControllerGetAxis(c, SDL_CONTROLLER_AXIS_TRIGGERLEFT) >> 7);
++        controller_trigger(c, SDL_CONTROLLER_AXIS_TRIGGERLEFT);
+     pState->Gamepad.bAnalogButtons[XBOX_BUTTON_RTRIGGER] =
+-        (BYTE)(SDL_GameControllerGetAxis(c, SDL_CONTROLLER_AXIS_TRIGGERRIGHT) >> 7);
++        controller_trigger(c, SDL_CONTROLLER_AXIS_TRIGGERRIGHT);
+ 
+     /* SDL Y axis points down; the Xbox Y axis points up -- invert.
+      * Use (-1 - v) so v = -32768 does not overflow SHORT. */

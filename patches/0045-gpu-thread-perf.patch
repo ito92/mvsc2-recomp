@@ -1,0 +1,232 @@
+diff --git a/src/kernel/nv2a_vsh_interp.c b/src/kernel/nv2a_vsh_interp.c
+index 356fa2f..4a4209c 100644
+--- a/src/kernel/nv2a_vsh_interp.c
++++ b/src/kernel/nv2a_vsh_interp.c
+@@ -371,6 +371,54 @@ static void decode_src(const uint32_t *ins, int which, VshSrc *o)
+     o->sw[2] = (uint8_t)((swz >> 2) & 3); o->sw[3] = (uint8_t)(swz & 3);
+ }
+ 
++/* The decoded program once more, in the form vsh_run_dec executes: every source resolved to a register file and an
++ * index (temps and oPos share one array, oPos as T[12]), a constant without relative addressing to its row, the
++ * identity swizzle and the full write mask flagged, each destination to an index. The per-vertex loop then only
++ * moves data; with MvC2's 12-14 instruction programs, at several hundred thousand vertices a second in a fight, the
++ * mux/reg tests, swizzle loads and masked writes per operand were most of its cost. Same arithmetic as run_mac in
++ * the same order, so RECOMP_VSH_VERIFY still compares bit for bit. */
++typedef struct { uint8_t file, idx, ident, neg, sw[4]; uint16_t cidx; } VshFSrc;   /* file: 0 T, 1 input, 2 c[], 3 c[a0+] */
++typedef struct {
++    uint8_t mac, ilu, need, end, mdst, mfull, mmask, idst, ifull, imask, odst, ofull, omask, out_ilu;
++    VshFSrc s[3];
++} VshFIns;
++static VshFIns s_fast[NV2A_VSH_SLOTS];
++
++static void build_fast(void)
++{
++    uint32_t i;
++    int k;
++    for (i = 0; i < s_dec_n; i++) {
++        const VshIns *d = &s_dec[i];
++        VshFIns *f = &s_fast[i];
++        uint32_t it;
++        memset(f, 0, sizeof *f);
++        f->mac = d->mac; f->ilu = d->ilu; f->need = d->need; f->end = d->end; f->out_ilu = d->out_ilu;
++        for (k = 0; k < 3; k++) {
++            const VshSrc *src = &d->src[k];
++            VshFSrc *o = &f->s[k];
++            if (src->mux == 1) { o->file = 0; o->idx = (uint8_t)(src->reg == 12 ? 12 : (src->reg < 12 ? src->reg : 0)); }
++            else if (src->mux == 2) { o->file = 1; o->idx = d->input; }
++            else { o->file = d->rel ? 3 : 2; o->cidx = d->cidx < NV2A_VSH_CONSTANTS || d->rel ? d->cidx : 0; }
++            memcpy(o->sw, src->sw, 4);
++            o->ident = src->sw[0] == 0 && src->sw[1] == 1 && src->sw[2] == 2 && src->sw[3] == 3;
++            o->neg = src->neg;
++        }
++        /* The MAC result goes to a temp or oPos; arl (13) writes none. */
++        f->mdst = 255;
++        if (d->mac && d->mac != 13 && d->mac_mask && d->tdst <= 12) f->mdst = d->tdst;
++        f->mmask = d->mac_mask; f->mfull = d->mac_mask == 0xF;
++        it = d->mac ? 1u : d->tdst;      /* see vsh_run_ref */
++        f->idst = (d->ilu && d->ilu_mask && it <= 12) ? (uint8_t)it : 255;
++        f->imask = d->ilu_mask; f->ifull = d->ilu_mask == 0xF;
++        /* Outputs: oPos is T[12]; o1..o12 are output registers 1..12 (13 + n in this numbering);
++         * constant writes never reach here (s_cxt_write takes vsh_run_ref). */
++        f->odst = 255;
++        if (d->omask && d->out_reg) f->odst = d->oaddr == 0 ? 12 : (d->oaddr < 13 ? (uint8_t)(13 + d->oaddr) : 255);
++        f->omask = d->omask; f->ofull = d->omask == 0xF;
++    }
++}
++
+ static void decode_program(void)
+ {
+     uint32_t s, n = 0;
+@@ -397,6 +445,7 @@ static void decode_program(void)
+         if (d->end) break;
+     }
+     s_dec_n = n; s_dec_gen = s_prog_gen; s_dec_start = s_start_slot;
++    build_fast();
+ }
+ 
+ static inline vec4 dec_read(const VshIns *d, const VshSrc *src, const float in[NV2A_VSH_INPUTS][4],
+@@ -418,65 +467,93 @@ static inline vec4 dec_read(const VshIns *d, const VshSrc *src, const float in[N
+     return r;
+ }
+ 
++static inline __attribute__((always_inline)) void fast_read(const VshFSrc *o, const float in[NV2A_VSH_INPUTS][4],
++                                                           float R[26][4], int a0, float r[4])
++{
++    const float *p;
++    if (o->file == 0) p = R[o->idx];
++    else if (o->file == 1) p = in[o->idx];
++    else if (o->file == 2) p = s_const[o->cidx];
++    else {
++        int ci = (int)o->cidx + a0;
++        if (ci < 0 || ci >= NV2A_VSH_CONSTANTS) ci = 0;
++        p = s_const[ci];
++    }
++    if (o->ident) { r[0] = p[0]; r[1] = p[1]; r[2] = p[2]; r[3] = p[3]; }
++    else { r[0] = p[o->sw[0]]; r[1] = p[o->sw[1]]; r[2] = p[o->sw[2]]; r[3] = p[o->sw[3]]; }
++    if (o->neg) { r[0] = -r[0]; r[1] = -r[1]; r[2] = -r[2]; r[3] = -r[3]; }
++}
++
++static inline __attribute__((always_inline)) void fast_write(float *dst, const float *v, int full, uint32_t mask)
++{
++    if (full) { dst[0] = v[0]; dst[1] = v[1]; dst[2] = v[2]; dst[3] = v[3]; return; }
++    if (mask & 8) dst[0] = v[0];
++    if (mask & 4) dst[1] = v[1];
++    if (mask & 2) dst[2] = v[2];
++    if (mask & 1) dst[3] = v[3];
++}
++
+ static int vsh_run_dec(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out)
+ {
+-    vec4 temp[12], opos;
+-    float outregs[13][4];
++    /* R[0..11] temps, R[12] oPos, R[13 + n] output register n (1..12). */
++    float R[26][4];
+     int a0 = 0;
+     uint32_t i;
+ 
+     if (s_dec_gen != s_prog_gen || s_dec_start != s_start_slot)
+         decode_program();
+-    memset(temp, 0, sizeof temp);
+-    memset(&opos, 0, sizeof opos);
+-    memset(outregs, 0, sizeof outregs);
+-    outregs[3][3] = outregs[4][3] = 1.0f;
+-    outregs[9][3] = outregs[10][3] = outregs[11][3] = outregs[12][3] = 1.0f;
++    memset(R, 0, sizeof R);
++    R[13 + 3][3] = R[13 + 4][3] = 1.0f;
++    R[13 + 9][3] = R[13 + 10][3] = R[13 + 11][3] = R[13 + 12][3] = 1.0f;
+ 
+     for (i = 0; i < s_dec_n; i++) {
+-        const VshIns *d = &s_dec[i];
+-        vec4 a = {{0, 0, 0, 0}}, b = {{0, 0, 0, 0}}, c = {{0, 0, 0, 0}};
+-        vec4 mres = {{0, 0, 0, 0}}, ires = {{0, 0, 0, 0}};
+-        if (d->need & 1) a = dec_read(d, &d->src[0], in, temp, &opos, a0);
+-        if (d->need & 2) b = dec_read(d, &d->src[1], in, temp, &opos, a0);
+-        if (d->need & 4) c = dec_read(d, &d->src[2], in, temp, &opos, a0);
+-        if (d->mac)
+-            mres = run_mac(d->mac, a, b, c, &a0);
+-        if (d->ilu)
+-            ires = run_ilu(d->ilu, c);
+-        if (d->mac && d->mac != 13 && d->mac_mask) {
+-            float *dst = d->tdst == 12 ? opos.v : (d->tdst < 12 ? temp[d->tdst].v : NULL);
+-            if (dst) write_masked(dst, &mres, d->mac_mask);
+-        }
+-        if (d->ilu && d->ilu_mask) {
+-            uint32_t it = d->mac ? 1u : d->tdst;      /* see vsh_run_ref */
+-            float *dst = it == 12 ? opos.v : (it < 12 ? temp[it].v : NULL);
+-            if (dst) write_masked(dst, &ires, d->ilu_mask);
+-        }
+-        if (d->omask) {
+-            const vec4 *src = d->out_ilu ? &ires : &mres;
+-            if (!d->out_reg) {
+-                if (s_cxt_write && d->oaddr < NV2A_VSH_CONSTANTS)
+-                    write_masked(s_const[d->oaddr], src, d->omask);
+-            } else if (d->oaddr == 0) {
+-                write_masked(opos.v, src, d->omask);
+-            } else if (d->oaddr < 13) {
+-                write_masked(outregs[d->oaddr], src, d->omask);
++        const VshFIns *f = &s_fast[i];
++        float a[4] = {0, 0, 0, 0}, b[4] = {0, 0, 0, 0}, c[4] = {0, 0, 0, 0};
++        float m[4] = {0, 0, 0, 0}, il[4] = {0, 0, 0, 0};
++        int k;
++        if (f->need & 1) fast_read(&f->s[0], in, R, a0, a);
++        if (f->need & 2) fast_read(&f->s[1], in, R, a0, b);
++        if (f->need & 4) fast_read(&f->s[2], in, R, a0, c);
++        if (f->mac) {
++            m[0] = a[0]; m[1] = a[1]; m[2] = a[2]; m[3] = a[3];
++            switch (f->mac) {                                  /* as run_mac */
++            case 1: break;
++            case 2: for (k = 0; k < 4; k++) m[k] = a[k] * b[k]; break;
++            case 3: for (k = 0; k < 4; k++) m[k] = a[k] + c[k]; break;
++            case 4: for (k = 0; k < 4; k++) m[k] = a[k] * b[k] + c[k]; break;
++            case 5: m[0] = m[1] = m[2] = m[3] = a[0]*b[0] + a[1]*b[1] + a[2]*b[2]; break;
++            case 6: m[0] = m[1] = m[2] = m[3] = a[0]*b[0] + a[1]*b[1] + a[2]*b[2] + b[3]; break;
++            case 7: m[0] = m[1] = m[2] = m[3] = a[0]*b[0] + a[1]*b[1] + a[2]*b[2] + a[3]*b[3]; break;
++            case 8: m[0] = 1.0f; m[1] = a[1] * b[1]; m[2] = a[2]; m[3] = b[3]; break;
++            case 9: for (k = 0; k < 4; k++) m[k] = a[k] < b[k] ? a[k] : b[k]; break;
++            case 10: for (k = 0; k < 4; k++) m[k] = a[k] >= b[k] ? a[k] : b[k]; break;
++            case 11: for (k = 0; k < 4; k++) m[k] = a[k] < b[k] ? 1.0f : 0.0f; break;
++            case 12: for (k = 0; k < 4; k++) m[k] = a[k] >= b[k] ? 1.0f : 0.0f; break;
++            case 13: a0 = (int)floorf(a[0] + 0.001f); break;
++            default: break;
+             }
+         }
+-        if (d->end) {
+-            int k;
+-            memcpy(out->pos, opos.v, sizeof out->pos);
++        if (f->ilu) {
++            vec4 cv, r;
++            memcpy(cv.v, c, sizeof cv.v);
++            r = run_ilu(f->ilu, cv);
++            memcpy(il, r.v, sizeof il);
++        }
++        if (f->mdst != 255) fast_write(R[f->mdst], m, f->mfull, f->mmask);
++        if (f->idst != 255) fast_write(R[f->idst], il, f->ifull, f->imask);
++        if (f->odst != 255) fast_write(R[f->odst], f->out_ilu ? il : m, f->ofull, f->omask);
++        if (f->end) {
+             for (k = 0; k < 4; k++) {
+-                float c0 = outregs[3][k], c1 = outregs[4][k];
++                float c0 = R[13 + 3][k], c1 = R[13 + 4][k];
+                 out->d0[k] = c0 > 1.0f ? 1.0f : (c0 >= 0.0f ? c0 : 0.0f);
+                 out->d1[k] = c1 > 1.0f ? 1.0f : (c1 >= 0.0f ? c1 : 0.0f);
+             }
+-            memcpy(out->fog, outregs[5], sizeof out->fog);
+-            memcpy(out->tex[0], outregs[9], sizeof out->tex[0]);
+-            memcpy(out->tex[1], outregs[10], sizeof out->tex[1]);
+-            memcpy(out->tex[2], outregs[11], sizeof out->tex[2]);
+-            memcpy(out->tex[3], outregs[12], sizeof out->tex[3]);
++            memcpy(out->pos, R[12], sizeof out->pos);
++            memcpy(out->fog, R[13 + 5], sizeof out->fog);
++            memcpy(out->tex[0], R[13 + 9], sizeof out->tex[0]);
++            memcpy(out->tex[1], R[13 + 10], sizeof out->tex[1]);
++            memcpy(out->tex[2], R[13 + 11], sizeof out->tex[2]);
++            memcpy(out->tex[3], R[13 + 12], sizeof out->tex[3]);
+             return 1;
+         }
+     }
+diff --git a/src/kernel/xbox_memory_layout.c b/src/kernel/xbox_memory_layout.c
+index ac17ffd..5f0b7a2 100644
+--- a/src/kernel/xbox_memory_layout.c
++++ b/src/kernel/xbox_memory_layout.c
+@@ -1485,8 +1485,21 @@ static void nv2a_ack_busy_bits(int flip_held)
+         }
+         /* Interlocked: the vblank-ack thread and the guest change other
+          * bits of the same word meanwhile. */
+-        if (*r & mask)
++        if (*r & mask) {
+             InterlockedAnd((volatile LONG *)r, (LONG)~mask);
++#if !defined(_WIN32)
++            /* A title's KickOff blocks on this event instead of spinning on
++             * the bit (mvsc2's mvc2_kick_flush_wait): on a phone the spin
++             * kept a fast core busy the whole time the pushbuffer thread
++             * worked, heat that the phone paid back by lowering its clocks.
++             * Weak, so a title that has no such event links without it. */
++            if (NV2A_ACK[i].offset == NV2A_ACK_PFB_FLUSH) {
++                extern void *g_nv2a_flush_event __attribute__((weak));
++                if (&g_nv2a_flush_event && g_nv2a_flush_event)
++                    SetEvent((HANDLE)g_nv2a_flush_event);
++            }
++#endif
++        }
+     }
+ }
+ 

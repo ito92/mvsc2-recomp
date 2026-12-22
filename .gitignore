@@ -1,5 +1,11 @@
 # Build artifacts
 build/
+build_mac/
+build_android/
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
 out/
 bin/
 *.obj
@@ -33,6 +39,7 @@ src/recomp/gen/
 
 # Game files (user must provide their own legally-owned copies)
 game/
+!/android/app/src/main/java/com/mvc2recomp/game/
 *.xbe
 *.iso
 *.xiso
@@ -86,6 +93,9 @@ build_release.log
 /scripts/*
 !/scripts/regen.ps1
 !/scripts/patch_gen.ps1
+!/scripts/patch_gen.py
+!/scripts/regen.sh
+!/scripts/build-android.sh
 !/scripts/build_installer.py
 !/scripts/recomplauncher_manifest.py
 !/scripts/build_texture_pack.py

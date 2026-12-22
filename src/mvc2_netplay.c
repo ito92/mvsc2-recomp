@@ -51,8 +51,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef _WIN32
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "shell32.lib")
+#endif
 
 extern ptrdiff_t g_xbox_mem_offset;
 extern __declspec(thread) uint32_t g_esp;
@@ -416,6 +418,7 @@ void mvc2_net_pad_hook(void)
     extern void mvc2_bot_pad_hook(int may_play);    /* the bot (mvc2_bot.c): offline, or a replay past its end */
     extern void mvc2_bot_team_hook(void);           /* MVC2_BOT_TEAM: the teams, set while a match loads */
     mvc2_bot_team_hook();
+    { extern void mvc2_teams_pad_hook(void); mvc2_teams_pad_hook(); }   /* team sizes, a pad per fighter */
     { extern void mvc2_buttons_frame(void); mvc2_buttons_frame(); }   /* a room's match: each seat's Button Config */
     {   /* typing into the room's chat (mvc2_panel.c), on the keyboard or the pad's letter dial: the pads do nothing
          * in the game meanwhile */
@@ -499,6 +502,21 @@ extern int mvc2_gpu_drain(unsigned ms);       /* recomp_manual.c */
 int mvc2_net_fast(void)
 {
     return s_fast || (s_turbo && GetCurrentThreadId() == s_main_tid);
+}
+
+/* Offline host pacing replaces only the main game's explicit wait immediately before its swap.
+ * The SDK's other waits (including audio and display mode changes) still use the guest vblank. */
+#ifndef _WIN32
+static __declspec(thread) int s_offline_paced;
+#endif
+int mvc2_offline_vblank_wait(uint32_t caller)
+{
+#ifndef _WIN32
+    return s_offline_paced && caller == 0x001EE6F8u;
+#else
+    (void)caller;
+    return 0;
+#endif
 }
 
 static double s_drain_ms, s_fast_ms;            /* time spent waiting for the GPU / running re-run frames */
@@ -653,9 +671,15 @@ static void stage_take(uint32_t flags, int always)   /* the peer's stage, if it 
  * other.) mvc2_room.c's room check uses the same. */
 uint32_t mvc2_net_build_id(void)
 {
+#ifdef _WIN32
     const IMAGE_DOS_HEADER *d = (const IMAGE_DOS_HEADER *)GetModuleHandleA(NULL);
     const IMAGE_NT_HEADERS *nt = (const IMAGE_NT_HEADERS *)((const char *)d + d->e_lfanew);
     return nt->FileHeader.TimeDateStamp ^ (nt->OptionalHeader.SizeOfImage * 2654435761u) ^ nt->OptionalHeader.CheckSum;
+#else
+    /* The executable's own build UUID (Mach-O LC_UUID; mvc2_posix.c), which a copy keeps. */
+    extern uint32_t mvc2_posix_build_id(void);
+    return mvc2_posix_build_id();
+#endif
 }
 static uint32_t build_id(void) { return mvc2_net_build_id(); }
 
@@ -1669,7 +1693,13 @@ void mvc2_net_run_frame(void)
     }
     switch (s_mode) {
     case M_OFF:
+#ifndef _WIN32
+        { extern int mvc2_menu_frame_begin(void); s_offline_paced = mvc2_menu_frame_begin(); }
+#endif
         run_one(0, s_frame);
+#ifndef _WIN32
+        { extern void mvc2_menu_frame_end(void); s_offline_paced = 0; mvc2_menu_frame_end(); }
+#endif
         return;
     case M_RECORD:
         s_capture = 1;
@@ -1761,7 +1791,9 @@ static void fresh_save(void)
 {
     extern const char *mvc2_data_dir(void);
     char sd[MAX_PATH + 2];
+#ifdef _WIN32
     SHFILEOPSTRUCTA op;
+#endif
     if (!s_save_env_kept) {
         const char *v = getenv("RECOMP_SAVE_DIR");
         snprintf(s_save_env, sizeof s_save_env, "%s", v ? v : "-");
@@ -1769,9 +1801,13 @@ static void fresh_save(void)
     }
     memset(sd, 0, sizeof sd);
     snprintf(sd, MAX_PATH, "%s\\netplay_save", mvc2_data_dir());
+#ifdef _WIN32
     memset(&op, 0, sizeof op);
     op.wFunc = FO_DELETE; op.pFrom = sd; op.fFlags = FOF_NO_UI;
     if (GetFileAttributesA(sd) != INVALID_FILE_ATTRIBUTES) SHFileOperationA(&op);
+#else
+    { extern void mvc2_posix_rmtree(const char *path); mvc2_posix_rmtree(sd); }
+#endif
     CreateDirectoryA(sd, NULL);
     _putenv_s("RECOMP_SAVE_DIR", sd);
 }

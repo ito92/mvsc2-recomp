@@ -1,0 +1,348 @@
+diff --git a/src/apu/apu_vp.c b/src/apu/apu_vp.c
+index 1d20174..2d06ca2 100644
+--- a/src/apu/apu_vp.c
++++ b/src/apu/apu_vp.c
+@@ -219,8 +219,13 @@ static int apu_fe_ctx_on(void)
+     if (on < 0) { const char *e = getenv("RECOMP_APU_FE_CTX"); on = e && e[0] == '1'; }
+     return on;
+ }
+-static __declspec(thread) uint32_t t_fe_cv, t_fe_av;
+-static __declspec(thread) uint8_t t_fe_cv_set, t_fe_av_set;
++#ifdef _MSC_VER
++#define APU_TLS __declspec(thread)
++#else
++#define APU_TLS _Thread_local
++#endif
++static APU_TLS uint32_t t_fe_cv, t_fe_av;
++static APU_TLS uint8_t t_fe_cv_set, t_fe_av_set;
+ #define FE_CV(d) ((t_fe_cv_set && apu_fe_ctx_on()) ? t_fe_cv : (d)->regs[NV_PAPU_FECV])
+ #define FE_AV(d) ((t_fe_av_set && apu_fe_ctx_on()) ? t_fe_av : (d)->regs[NV_PAPU_FEAV])
+ #define FE_SET_CV(d, x) do { (d)->regs[NV_PAPU_FECV] = (x); t_fe_cv = (x); t_fe_cv_set = 1; } while (0)
+diff --git a/src/kernel/kernel_bridge.c b/src/kernel/kernel_bridge.c
+index c78ec91..e54d65b 100644
+--- a/src/kernel/kernel_bridge.c
++++ b/src/kernel/kernel_bridge.c
+@@ -5833,7 +5833,7 @@ typedef struct {
+ } SuspSlot;
+ #define SUSP_SLOTS 256
+ static SuspSlot s_susp[SUSP_SLOTS];
+-static __declspec(thread) SuspSlot *t_susp;
++static XBOX_THREAD_LOCAL SuspSlot *t_susp;
+ 
+ static int susp_raw(void)
+ {
+diff --git a/src/kernel/nv2a_pb_exec.c b/src/kernel/nv2a_pb_exec.c
+index 0858256..78bfe91 100644
+--- a/src/kernel/nv2a_pb_exec.c
++++ b/src/kernel/nv2a_pb_exec.c
+@@ -2618,7 +2618,33 @@ static void xf_rows(const XfTri *T, int y0, int step, XfCount *cnt)
+ #define NV_RASTER_MAX_THREADS 16
+ #define NV_RASTER_MT_MIN_PIXELS 8192
+ 
++#if defined(__APPLE__)
++#include <pthread.h>
++#include <sys/sysctl.h>
++#endif
++#if !defined(_WIN32)
++#include <unistd.h>
++#endif
++
++/* The default pool: all cores but four on Windows and Linux. On Apple silicon the rows are split evenly, so one worker
++ * on an efficiency core holds up the whole run: the performance cores only, less two for the title and the window. */
++static int raster_default_threads(void)
++{
+ #if defined(_WIN32)
++    SYSTEM_INFO si;
++    GetSystemInfo(&si);
++    return (int)si.dwNumberOfProcessors - 4;
++#elif defined(__APPLE__)
++    int n = 0;
++    size_t len = sizeof n;
++    if (sysctlbyname("hw.perflevel0.physicalcpu", &n, &len, NULL, 0) == 0 && n > 0)
++        return n - 2;
++    return (int)sysconf(_SC_NPROCESSORS_ONLN) - 4;
++#else
++    return (int)sysconf(_SC_NPROCESSORS_ONLN) - 4;
++#endif
++}
++
+ static struct {
+     int n;                                  /* threads incl. the caller */
+     HANDLE start[NV_RASTER_MAX_THREADS], done;
+@@ -2644,6 +2670,9 @@ static void xf_rows_owned(const XfTri *tris, int ntris, int k, int n,
+ static DWORD WINAPI raster_worker(LPVOID arg)
+ {
+     int k = (int)(intptr_t)arg;
++#if defined(__APPLE__)
++    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);   /* the performance cores */
++#endif
+     for (;;) {
+         WaitForSingleObject(s_pool.start[k], INFINITE);
+         memset(&s_pool.cnt[k], 0, sizeof s_pool.cnt[k]);
+@@ -2659,11 +2688,9 @@ static int raster_pool_size(void)
+     static int init;
+     if (!init) {
+         const char *e = getenv("RECOMP_RASTER_THREADS");
+-        SYSTEM_INFO si;
+         int n, k;
+         init = 1;
+-        GetSystemInfo(&si);
+-        n = e ? atoi(e) : (int)si.dwNumberOfProcessors - 4;
++        n = e ? atoi(e) : raster_default_threads();
+         if (n < 1) n = 1;
+         if (n > NV_RASTER_MAX_THREADS) n = NV_RASTER_MAX_THREADS;
+         s_pool.n = n;
+@@ -2708,16 +2735,7 @@ static void xf_rows_parallel(const XfTri *T, int ntris, long px,
+         total->zpass += s_pool.cnt[k].zpass;
+     }
+ }
+-#else
+-static void xf_rows_parallel(const XfTri *T, int ntris, long px,
+-                             XfCount *total)
+-{
+-    int k;
+-    (void)px;
+-    for (k = 0; k < ntris; k++)
+-        xf_rows(&T[k], T[k].miny, 1, total);
+-}
+-#endif
++
+ 
+ /* Triangles waiting for the end of their batch.
+  *
+diff --git a/src/platform/win32_compat.c b/src/platform/win32_compat.c
+index 62d0a18..ae8e8f6 100644
+--- a/src/platform/win32_compat.c
++++ b/src/platform/win32_compat.c
+@@ -55,6 +55,7 @@ LONG InterlockedIncrement(volatile LONG *p)        { return __atomic_add_fetch(p
+ LONG InterlockedDecrement(volatile LONG *p)        { return __atomic_sub_fetch(p, 1, __ATOMIC_SEQ_CST); }
+ LONG InterlockedExchange(volatile LONG *p, LONG v) { return __atomic_exchange_n(p, v, __ATOMIC_SEQ_CST); }
+ LONG InterlockedExchangeAdd(volatile LONG *p, LONG v) { return __atomic_fetch_add(p, v, __ATOMIC_SEQ_CST); }
++LONG InterlockedAdd(volatile LONG *p, LONG v)         { return __atomic_add_fetch(p, v, __ATOMIC_SEQ_CST); }
+ 
+ LONG InterlockedAnd(volatile LONG *p, LONG v)      { return __atomic_fetch_and(p, v, __ATOMIC_SEQ_CST); }
+ LONG InterlockedOr(volatile LONG *p, LONG v)       { return __atomic_fetch_or(p, v, __ATOMIC_SEQ_CST); }
+@@ -822,6 +823,13 @@ VOID ExitThread(DWORD exitCode)
+     pthread_exit(NULL);
+ }
+ 
++DWORD GetThreadId(HANDLE h)
++{
++    if (!h || h == PSEUDO_CURRENT_THREAD) return GetCurrentThreadId();
++    w32_object *o = (w32_object *)h;
++    return o->kind == K_THREAD ? o->tid : 0;
++}
++
+ BOOL GetExitCodeThread(HANDLE h, LPDWORD exitCode)
+ {
+     w32_object *o = (w32_object *)h;
+@@ -938,7 +946,7 @@ BOOL GetProcessAffinityMask(HANDLE process, DWORD_PTR *process_mask,
+     return TRUE;
+ }
+ 
+-VOID SwitchToThread(void) { sched_yield(); }
++BOOL SwitchToThread(void) { sched_yield(); return TRUE; }
+ 
+ DWORD QueueUserAPC(PAPCFUNC func, HANDLE thread, ULONG_PTR data)
+ {
+diff --git a/src/platform/win32_compat.h b/src/platform/win32_compat.h
+index 6d0a9a2..9cbcb43 100644
+--- a/src/platform/win32_compat.h
++++ b/src/platform/win32_compat.h
+@@ -89,6 +89,7 @@ LONG InterlockedIncrement(volatile LONG *Addend);
+ LONG InterlockedDecrement(volatile LONG *Addend);
+ LONG InterlockedExchange(volatile LONG *Target, LONG Value);
+ LONG InterlockedExchangeAdd(volatile LONG *Addend, LONG Value);
++LONG InterlockedAdd(volatile LONG *Addend, LONG Value);
+ LONG InterlockedAnd(volatile LONG *Destination, LONG Value);
+ LONG InterlockedOr(volatile LONG *Destination, LONG Value);
+ LONG InterlockedCompareExchange(volatile LONG *Dest, LONG Exchange, LONG Comparand);
+@@ -166,6 +167,7 @@ DWORD  ResumeThread(HANDLE h);
+ DWORD  SuspendThread(HANDLE h);
+ BOOL   TerminateThread(HANDLE h, DWORD exitCode);
+ DWORD  GetCurrentThreadId(void);
++DWORD  GetThreadId(HANDLE thread);
+ HANDLE GetCurrentThread(void);
+ HANDLE GetCurrentProcess(void);
+ DWORD  GetCurrentProcessId(void);
+@@ -179,7 +181,7 @@ int    GetThreadPriority(HANDLE h);
+ DWORD_PTR SetThreadAffinityMask(HANDLE h, DWORD_PTR mask);
+ BOOL   GetProcessAffinityMask(HANDLE process, DWORD_PTR *process_mask,
+                               DWORD_PTR *system_mask);
+-VOID   SwitchToThread(void);
++BOOL   SwitchToThread(void);   /* as on Windows: nonzero if another thread ran */
+ DWORD  QueueUserAPC(PAPCFUNC func, HANDLE thread, ULONG_PTR data);
+ 
+ /* ---- Sleep ------------------------------------------------------------ */
+@@ -589,6 +591,8 @@ static inline MMRESULT waveOutUnprepareHeader(HWAVEOUT h, WAVEHDR *hdr, UINT sz)
+ { (void)h;(void)hdr;(void)sz; return MMSYSERR_NOERROR; }
+ static inline MMRESULT waveOutWrite(HWAVEOUT h, WAVEHDR *hdr, UINT sz)
+ { (void)h;(void)hdr;(void)sz; return MMSYSERR_NOERROR; }
++static inline MMRESULT timeBeginPeriod(UINT p) { (void)p; return MMSYSERR_NOERROR; }
++static inline MMRESULT timeEndPeriod(UINT p) { (void)p; return MMSYSERR_NOERROR; }
+ static inline MMRESULT waveOutReset(HWAVEOUT h) { (void)h; return MMSYSERR_NOERROR; }
+ static inline MMRESULT waveOutClose(HWAVEOUT h) { (void)h; return MMSYSERR_NOERROR; }
+ 
+diff --git a/src/usb/ohci.c b/src/usb/ohci.c
+index d196db2..9b9c631 100644
+--- a/src/usb/ohci.c
++++ b/src/usb/ohci.c
+@@ -1151,6 +1151,12 @@ static void ohci_reset(OhciController *hc, uint32_t base, int index)
+ #endif
+ static void hc_sleep_tick(HANDLE *pt)
+ {
++#ifndef _WIN32
++    /* POSIX Sleep is nanosleep-backed and already exact enough for the 4 ms cadence. */
++    (void)pt;
++    Sleep(OHCI_TICK_MS);
++    return;
++#else
+     if (!*pt) {
+         *pt = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+         if (!*pt) *pt = INVALID_HANDLE_VALUE;
+@@ -1163,6 +1169,7 @@ static void hc_sleep_tick(HANDLE *pt)
+         }
+     }
+     Sleep(OHCI_TICK_MS);
++#endif
+ }
+ static DWORD WINAPI ohci_thread(LPVOID unused)
+ {
+diff --git a/src/video/CMakeLists.txt b/src/video/CMakeLists.txt
+index 331d2e2..9a2c629 100644
+--- a/src/video/CMakeLists.txt
++++ b/src/video/CMakeLists.txt
+@@ -23,4 +23,8 @@ else()
+     find_package(SDL2 REQUIRED)
+     target_sources(xbox_video PRIVATE fb_present_sdl.c)
+     target_link_libraries(xbox_video PUBLIC SDL2::SDL2)
++    if(APPLE)
++        # fb_present_sdl.c brings the window to the front through the Objective-C runtime.
++        target_link_libraries(xbox_video PUBLIC objc "-framework AppKit")
++    endif()
+ endif()
+diff --git a/src/video/fb_present_sdl.c b/src/video/fb_present_sdl.c
+index 87b7ef7..6b7a0a9 100644
+--- a/src/video/fb_present_sdl.c
++++ b/src/video/fb_present_sdl.c
+@@ -47,6 +47,42 @@
+ #include "video_player.h"
+ #include "keyboard_sdl.h"     /* src/input: keys into the pad stand-in */
+ 
++#if defined(__APPLE__)
++#include <SDL_syswm.h>
++#include <objc/message.h>
++#include <objc/runtime.h>
++
++/* Started from a terminal, the process is not a foreground app, and its window can open on another Space (behind a
++ * full-screen terminal, say) with focus left where it was. Make it a regular app, bring it to the front and let the
++ * window follow the active Space, so it opens where the player is looking. Plain objc_msgSend, no Objective-C file. */
++static void fbwin_bring_forward(SDL_Window *win)
++{
++    typedef id (*msg_id)(id, SEL);
++    typedef void (*msg_void_long)(id, SEL, long);
++    typedef void (*msg_void_bool)(id, SEL, BOOL);
++    typedef void (*msg_void_id)(id, SEL, id);
++    typedef unsigned long (*msg_ulong)(id, SEL);
++    typedef void (*msg_void_ulong)(id, SEL, unsigned long);
++    SDL_SysWMinfo info;
++    id app = ((msg_id)objc_msgSend)((id)objc_getClass("NSApplication"), sel_registerName("sharedApplication"));
++
++    if (app) {
++        ((msg_void_long)objc_msgSend)(app, sel_registerName("setActivationPolicy:"), 0);   /* Regular */
++        ((msg_void_bool)objc_msgSend)(app, sel_registerName("activateIgnoringOtherApps:"), YES);
++    }
++    SDL_VERSION(&info.version);
++    if (SDL_GetWindowWMInfo(win, &info) && info.subsystem == SDL_SYSWM_COCOA && info.info.cocoa.window) {
++        id w = (id)info.info.cocoa.window;
++        unsigned long b = ((msg_ulong)objc_msgSend)(w, sel_registerName("collectionBehavior"));
++        b |= 1ul << 1;      /* NSWindowCollectionBehaviorMoveToActiveSpace */
++        b |= 1ul << 8;      /* NSWindowCollectionBehaviorFullScreenAuxiliary: may sit over a full-screen app */
++        ((msg_void_ulong)objc_msgSend)(w, sel_registerName("setCollectionBehavior:"), b);
++        ((msg_void_id)objc_msgSend)(w, sel_registerName("makeKeyAndOrderFront:"), (id)0);
++    }
++    SDL_RaiseWindow(win);
++}
++#endif
++
+ extern ptrdiff_t xbox_GetMemoryOffset(void);
+ extern void xbox_InputSetMainPump(int on);   /* src/input/xinput_device.c */
+ extern int  xbox_InputAnyOpen(void);
+@@ -314,6 +350,9 @@ int xbox_HostWindowMain(int (*guest_main)(void))
+         return guest_main();
+     }
+     SDL_RenderSetLogicalSize(ren, (int)FB_W, (int)FB_H);
++#if defined(__APPLE__)
++    fbwin_bring_forward(win);
++#endif
+     {
+         SDL_RendererInfo ri;
+         if (SDL_GetRendererInfo(ren, &ri) == 0)
+diff --git a/templates/runtime/recomp_types.h b/templates/runtime/recomp_types.h
+index a9f459b..b5cf168 100644
+--- a/templates/runtime/recomp_types.h
++++ b/templates/runtime/recomp_types.h
+@@ -227,8 +227,53 @@ extern RECOMP_TLS uint32_t g_seh_ebp;
+ #define RECOMP_ATOMIC_ADD32(p, v)     ((uint32_t)_InterlockedExchangeAdd((volatile long *)(p), (long)(v)))
+ #define RECOMP_ATOMIC_CAS32(p, cmp, val)     ((uint32_t)_InterlockedCompareExchange((volatile long *)(p),                                            (long)(val), (long)(cmp)))
+ #else
+-#define RECOMP_ATOMIC_ADD32(p, v)     ((uint32_t)__sync_fetch_and_add((volatile uint32_t *)(p), (uint32_t)(v)))
+-#define RECOMP_ATOMIC_CAS32(p, cmp, val)     ((uint32_t)__sync_val_compare_and_swap((volatile uint32_t *)(p),                                            (uint32_t)(cmp), (uint32_t)(val)))
++/* x86 lets a locked instruction straddle any alignment; arm64's atomics fault (SIGBUS) unless naturally aligned, and
++ * titles do lock-and/or/xadd on odd addresses (MvC2's USB request flags at +0x24 of an odd pointer). An unaligned
++ * access is done as a compare-and-swap of the aligned 8-byte word that holds it, which is as atomic as the original;
++ * one that straddles two 8-byte words (rare) falls back to a process-wide spin lock. Op: '+', '&', '|', '^', or 'c'
++ * (compare-and-swap: v is the new value, cmp the expected one). Returns the old value. */
++static inline uint32_t recomp_atomic_unaligned(volatile void *p, unsigned n, char op, uint32_t v, uint32_t cmp)
++{
++    uintptr_t a = (uintptr_t)p, base = a & ~(uintptr_t)7;
++    unsigned off = (unsigned)(a - base), sh = off * 8u;
++    uint64_t mask = n == 4 ? 0xFFFFFFFFull : n == 2 ? 0xFFFFull : 0xFFull;
++    uint32_t ov, r;
++    if (off + n <= 8u) {
++        volatile uint64_t *w = (volatile uint64_t *)base;
++        uint64_t o, nw;
++        do {
++            o = *w;
++            ov = (uint32_t)((o >> sh) & mask);
++            r = op == '+' ? ov + v : op == '&' ? (ov & v) : op == '|' ? (ov | v) : op == '^' ? (ov ^ v)
++                : (ov == (uint32_t)(cmp & mask) ? v : ov);
++            nw = (o & ~(mask << sh)) | (((uint64_t)r & mask) << sh);
++        } while (!__sync_bool_compare_and_swap(w, o, nw));
++        return ov;
++    } else {
++        static volatile int lk;
++        volatile uint8_t *b = (volatile uint8_t *)p;
++        unsigned i;
++        while (__sync_lock_test_and_set(&lk, 1)) { }
++        for (ov = 0, i = 0; i < n; i++) ov |= (uint32_t)b[i] << (8u * i);
++        r = op == '+' ? ov + v : op == '&' ? (ov & v) : op == '|' ? (ov | v) : op == '^' ? (ov ^ v)
++            : (ov == (uint32_t)(cmp & mask) ? v : ov);
++        for (i = 0; i < n; i++) b[i] = (uint8_t)(r >> (8u * i));
++        __sync_lock_release(&lk);
++        return ov;
++    }
++}
++static inline uint32_t recomp_atomic_add32(volatile void *p, uint32_t v)
++{
++    if ((uintptr_t)p & 3u) return recomp_atomic_unaligned(p, 4, '+', v, 0);
++    return __sync_fetch_and_add((volatile uint32_t *)p, v);
++}
++static inline uint32_t recomp_atomic_cas32(volatile void *p, uint32_t cmp, uint32_t val)
++{
++    if ((uintptr_t)p & 3u) return recomp_atomic_unaligned(p, 4, 'c', val, cmp);
++    return __sync_val_compare_and_swap((volatile uint32_t *)p, cmp, val);
++}
++#define RECOMP_ATOMIC_ADD32(p, v)     recomp_atomic_add32((volatile void *)(uintptr_t)(p), (uint32_t)(v))
++#define RECOMP_ATOMIC_CAS32(p, cmp, val)     recomp_atomic_cas32((volatile void *)(uintptr_t)(p), (uint32_t)(cmp), (uint32_t)(val))
+ #endif
+ 
+ /* Unlocked read-modify-write instructions on shared memory (dec dword [refcount], or byte [flags], 1). One instruction is
+@@ -258,6 +303,7 @@ RECOMP_RMW_DEF(xor, 32, uint32_t, long, _InterlockedXor, ^)
+     static inline uint32_t recomp_rmw_##name##bits(uint32_t va, uint32_t v) { \
+         volatile type *p = (volatile type *)((uintptr_t)va + g_xbox_mem_offset); \
+         if (va >= 0xFD000000u) { type o = *p; *p = (type)(o op (type)v); return o; } \
++        if ((uintptr_t)p & (sizeof(type) - 1u)) return recomp_atomic_unaligned(p, sizeof(type), #op[0], v, 0); \
+         return gcc(p, (type)v); }
+ RECOMP_RMW_DEF(add, 8, uint8_t, __sync_fetch_and_add, +)
+ RECOMP_RMW_DEF(add, 16, uint16_t, __sync_fetch_and_add, +)

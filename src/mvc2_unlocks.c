@@ -105,6 +105,27 @@ void mvc2_unlocks_after_load(void)
             s_gallery[1], s_stages);
 }
 
+/* The launcher menu (mvc2_menu_sdl.c): on or off now, and saved for the next start. Switched on, the player's own
+ * values are kept and everything is unlocked at once (as after a load); off, their own values come back. */
+void mvc2_unlocks_live(int on)
+{
+    int was = mvc2_unlocks_active();
+    uint32_t sys;
+    on = on != 0;
+    mvc2_unlocks_set(on);
+    s_active = on;
+    if (!g_xbox_mem_offset || on == was) return;
+    if (on) { mvc2_unlocks_after_load(); return; }
+    sys = G32(SYS_PTR);
+    if (!s_have_real || !sys) return;
+    G32(sys + 0x30) = s_masks[0]; G32(sys + 0x34) = s_masks[1];
+    G32(sys + 0x38) = s_masks[2]; G32(sys + 0x3C) = s_masks[3];
+    G32(GALLERY) = s_gallery[0]; G32(GALLERY + 4) = s_gallery[1];
+    G8(STAGES) = s_stages;
+    s_have_real = 0;
+    fprintf(stderr, "[UNLOCKS] back to the player's own unlocks\n");
+}
+
 void mvc2_unlocks_before_save(void)
 {
     if (!mvc2_unlocks_active() || !s_have_real)

@@ -1,0 +1,424 @@
+diff --git a/src/kernel/nv2a_vsh_interp.h b/src/kernel/nv2a_vsh_interp.h
+--- a/src/kernel/nv2a_vsh_interp.h
++++ b/src/kernel/nv2a_vsh_interp.h
+@@ -37,6 +37,25 @@
+     float tex[4][4];
+ } Nv2aVshOutput;
+ 
++/* The interpreter's decoded instruction stream, also used by host shader translators. */
++typedef struct { uint8_t neg, mux, reg, sw[4]; } Nv2aVshSource;
++typedef struct {
++    uint8_t mac, ilu, mac_mask, ilu_mask, tdst, omask, out_ilu, out_reg, rel, input, end, need;
++    uint16_t oaddr, cidx;
++    Nv2aVshSource src[3];
++} Nv2aVshInstruction;
++
++typedef struct {
++    const Nv2aVshInstruction *instructions;
++    const float (*constants)[4];
++    uint32_t count, input_mask, generation, start_slot, constant_generation;
++    uint32_t constant_mask[NV2A_VSH_CONSTANTS / 32];
++} Nv2aVshProgram;
++
++/* Borrow the current program and constants until the next interpreter state change. Returns 0
++ * if the program is incomplete, writes constants, or an interpreter diagnostic is requested. */
++int nv2a_vsh_program_view(Nv2aVshProgram *out);
++
+ void nv2a_vsh_set_load_slot(uint32_t slot);           /* _PROGRAM_LOAD      */
+ void nv2a_vsh_program_word(uint32_t word);            /* _PROGRAM(i)        */
+ void nv2a_vsh_set_start_slot(uint32_t slot);          /* _PROGRAM_START     */
+diff --git a/src/kernel/nv2a_vsh_interp.c b/src/kernel/nv2a_vsh_interp.c
+--- a/src/kernel/nv2a_vsh_interp.c
++++ b/src/kernel/nv2a_vsh_interp.c
+@@ -39,6 +39,7 @@
+ static uint32_t s_load_slot, s_load_word, s_start_slot;
+ /* Bumped on every program write, so the decoded copy (nv2a_vsh_run) knows when it is stale. */
+ static uint32_t s_prog_gen = 1;
++static uint32_t s_const_gen = 1;
+ static uint32_t s_const_load, s_const_word;
+ static uint32_t s_cxt_write;
+ static int      s_const_trace = -1;      /* RECOMP_VSH_DUMP: constant traffic */
+@@ -88,7 +89,7 @@
+ void nv2a_vsh_constant_word(uint32_t word)
+ {
+     if (s_const_load < NV2A_VSH_CONSTANTS)
+-        memcpy(&s_const[s_const_load][s_const_word], &word, 4);
++        nv2a_vsh_constant_component(s_const_load, s_const_word, word);
+     else if (vsh_dump_enabled()) {
+         static int warned;
+         if (warned++ < 8)
+@@ -111,8 +112,10 @@
+ 
+ void nv2a_vsh_set_constant(uint32_t index, const float v[4])
+ {
+-    if (index < NV2A_VSH_CONSTANTS)
++    if (index < NV2A_VSH_CONSTANTS && memcmp(s_const[index], v, sizeof s_const[index])) {
+         memcpy(s_const[index], v, sizeof s_const[index]);
++        ++s_const_gen;
++    }
+ }
+ 
+ void nv2a_vsh_set_instruction(uint32_t slot, const uint32_t words[4])
+@@ -194,8 +197,10 @@
+ 
+ void nv2a_vsh_constant_component(uint32_t index, uint32_t comp, uint32_t word)
+ {
+-    if (index < NV2A_VSH_CONSTANTS && comp < 4)
++    if (index < NV2A_VSH_CONSTANTS && comp < 4 && memcmp(&s_const[index][comp], &word, 4)) {
+         memcpy(&s_const[index][comp], &word, 4);
++        ++s_const_gen;
++    }
+ }
+ 
+ /* ---- execution ----------------------------------------------------------- */
+@@ -344,14 +349,11 @@
+  * same code (run_mac / run_ilu / write_masked). RECOMP_VSH_NODECODE=1 uses
+  * vsh_run_ref; RECOMP_VSH_VERIFY=1 runs both and counts any bitwise
+  * difference ([VSH] verify line every 2^20 vertices). */
+-typedef struct { uint8_t neg, mux, reg, sw[4]; } VshSrc;
+-typedef struct {
+-    uint8_t mac, ilu, mac_mask, ilu_mask, tdst, omask, out_ilu, out_reg, rel, input, end, need;
+-    uint16_t oaddr, cidx;
+-    VshSrc src[3];
+-} VshIns;
++typedef Nv2aVshSource VshSrc;
++typedef Nv2aVshInstruction VshIns;
+ static VshIns   s_dec[NV2A_VSH_SLOTS];
+ static uint32_t s_dec_n, s_dec_gen, s_dec_start = 0xFFFFFFFFu;
++static uint32_t s_input_mask, s_constant_mask[NV2A_VSH_CONSTANTS / 32];
+ 
+ static void decode_src(const uint32_t *ins, int which, VshSrc *o)
+ {
+@@ -422,6 +424,8 @@
+ static void decode_program(void)
+ {
+     uint32_t s, n = 0;
++    s_input_mask = 0;
++    memset(s_constant_mask, 0, sizeof s_constant_mask);
+     for (s = s_start_slot; s < NV2A_VSH_SLOTS; s++) {
+         const uint32_t *ins = s_program[s];
+         VshIns *d = &s_dec[n++];
+@@ -442,10 +446,41 @@
+             if (d->mac == 3 || d->mac == 4) d->need |= 4;
+         }
+         if (d->ilu) d->need |= 4;
++        for (k = 0; k < 3; ++k) {
++            uint32_t c;
++            if (!(d->need & (1u << k))) continue;
++            if (d->src[k].mux == 2) s_input_mask |= 1u << d->input;
++            else if (d->src[k].mux != 1) {
++                if (d->rel) memset(s_constant_mask, 0xFF, sizeof s_constant_mask);
++                else {
++                    c = d->cidx < NV2A_VSH_CONSTANTS ? d->cidx : 0;
++                    s_constant_mask[c / 32] |= 1u << (c % 32);
++                }
++            }
++        }
+         if (d->end) break;
+     }
+     s_dec_n = n; s_dec_gen = s_prog_gen; s_dec_start = s_start_slot;
+     build_fast();
++}
++
++int nv2a_vsh_program_view(Nv2aVshProgram *out)
++{
++    static int diagnostic = -1;
++    if (diagnostic < 0)
++        diagnostic = getenv("RECOMP_VSH_NODECODE") || getenv("RECOMP_VSH_VERIFY") || vsh_dump_enabled();
++    if (diagnostic || s_cxt_write) return 0;
++    if (s_dec_gen != s_prog_gen || s_dec_start != s_start_slot) decode_program();
++    if (!s_dec_n || !s_dec[s_dec_n - 1].end) return 0;
++    out->instructions = s_dec;
++    out->constants = (const float (*)[4])s_const;
++    out->count = s_dec_n;
++    out->input_mask = s_input_mask;
++    out->generation = s_dec_gen;
++    out->start_slot = s_dec_start;
++    out->constant_generation = s_const_gen;
++    memcpy(out->constant_mask, s_constant_mask, sizeof out->constant_mask);
++    return 1;
+ }
+ 
+ static inline vec4 dec_read(const VshIns *d, const VshSrc *src, const float in[NV2A_VSH_INPUTS][4],
+@@ -662,8 +697,10 @@
+         if (omask) {
+             const vec4 *src = field(ins, 3, 2, 1) ? &ires : &mres;
+             if (!field(ins, 3, 11, 1)) {                  /* to c[] */
+-                if (s_cxt_write && oaddr < NV2A_VSH_CONSTANTS)
++                if (s_cxt_write && oaddr < NV2A_VSH_CONSTANTS) {
+                     write_masked(s_const[oaddr], src, omask);
++                    ++s_const_gen;
++                }
+             } else if (oaddr == 0) {
+                 write_masked(opos.v, src, omask);
+             } else if (oaddr < 13) {
+diff --git a/src/kernel/nv2a_backend.h b/src/kernel/nv2a_backend.h
+--- a/src/kernel/nv2a_backend.h
++++ b/src/kernel/nv2a_backend.h
+@@ -14,11 +14,9 @@
+  * end may create its window and device lazily on the first call and pump its
+  * window messages from flip().
+  *
+- * Fixed-function, pre-transformed and vertex-program batches all arrive the
+- * same way: the executor transforms fixed-function vertices itself, runs
+- * vertex programs on the CPU (nv2a_vsh_interp.c) and clips at the near plane,
+- * so a back end only ever sees surface pixels. Blend, depth, alpha, cull and
+- * stencil state arrive in Nv2aRenderState.
++ * The executor transforms fixed-function vertices itself and normally runs vertex programs on the CPU.
++ * A backend with draw_program can instead accept their object-space inputs and execute the program on its GPU.
++ * Blend, depth, alpha, cull and stencil state arrive in Nv2aRenderState.
+  *
+  * ponytail: register-combiner state and texture stages 1-3 are not passed on:
+  * a back end sees stage 0 and the diffuse colour. Extend Nv2aBatch when that
+@@ -28,6 +26,7 @@
+ #define NV2A_BACKEND_H
+ 
+ #include <stdint.h>
++#include "nv2a_vsh_interp.h"
+ 
+ /* The colour surface being drawn into, in real (anti-aliased) pixels.
+  * aa_sx/aa_sy give the anti-aliasing factor, so width/aa_sx is the logical
+@@ -95,6 +94,18 @@
+     const Nv2aRenderState *state;
+ } Nv2aBatch;
+ 
++/* An optional host vertex-program draw. One vec4 for each bit of program->input_mask, in input-register
++ * order, interleaved by vertex. The vertices are already ordered as triangles, but still in object space.
++ * The backend must consume or copy the input and constants before returning. */
++typedef struct {
++    const float *vertices;
++    uint32_t count, input_count;
++    const Nv2aVshProgram *program;
++    const Nv2aTexture *texture;
++    const Nv2aRenderState *state;
++    float uv_scale[2];
++} Nv2aProgramBatch;
++
+ typedef struct {
+     /* flags: CLEAR_SURFACE bits (Z 0x1, stencil 0x2, colour 0xF0).
+      * zstencil: SET_ZSTENCIL_CLEAR_VALUE (depth in the top 24 bits for Z24S8). */
+@@ -102,6 +113,10 @@
+                   uint32_t flags, uint32_t argb, uint32_t zstencil);
+     void (*draw)(const Nv2aSurface *s, const Nv2aBatch *b);
+     void (*flip)(void);
++    /* Return 0 to let the executor run the CPU interpreter and normal draw call instead. */
++    int (*draw_program)(const Nv2aSurface *s, const Nv2aProgramBatch *b);
++    /* Optional live selection; queried before gathering the raw vertex attributes. */
++    int (*program_enabled)(void);
+ } Nv2aBackend;
+ 
+ /* Register (or, with NULL, remove) the back end. Call before the title starts
+diff --git a/src/kernel/nv2a_pb_exec.c b/src/kernel/nv2a_pb_exec.c
+--- a/src/kernel/nv2a_pb_exec.c
++++ b/src/kernel/nv2a_pb_exec.c
+@@ -2095,21 +2095,10 @@
+ /* `textured`: the batch carried texture coordinates, so the bound texture is
+  * part of it. */
+ uint32_t g_dbg_batches, g_dbg_flush0, g_dbg_xffail, g_dbg_short, g_dbg_begin, g_dbg_ilf, g_dbg_dpn, g_dbg_dp;
+-static void backend_flush(int textured)
+-{
+-    Nv2aSurface surf;
+-    Nv2aRenderState rs;
+-    Nv2aTexture tex;
+-    Nv2aBatch batch;
++static const Nv2aTexture *backend_texture(int textured, uint32_t count, Nv2aTexture *tex)
++{
+     int use_rgb, use_a, in_textured = textured;
+ 
+-    if (!s_bcount) { g_dbg_flush0++; return; }
+-    current_surface(&surf);
+-    current_render_state(&rs);
+-    batch.vertices = s_bverts;
+-    batch.count = s_bcount;
+-    batch.texture = NULL;
+-    batch.state = &rs;
+     /* Once the title programs the combiners they decide what texture stage 0
+      * contributes. A vertex-colour quad (the boot screen gradient) leaves a
+      * stale texture bound and the combiners ignore it; modulating by it painted
+@@ -2148,25 +2137,42 @@
+                 memcpy(last, sg, sizeof sg);
+                 nlog++;
+                 fprintf(stderr, "[RCDBG] n=%u stage=%08X cicw0=%08X aicw0=%08X cocw0=%08X aocw0=%08X fin0=%08X fin1=%08X texfmt=%02X use_rgb=%d use_a=%d textured=%d in_textured=%d valid=%d off=%08X pal=%08X\n",
+-                        s_bcount, s_gpu.rc.stage_program, s_gpu.rc.color_icw[0], s_gpu.rc.alpha_icw[0], s_gpu.rc.color_ocw[0], s_gpu.rc.alpha_ocw[0],
++                        count, s_gpu.rc.stage_program, s_gpu.rc.color_icw[0], s_gpu.rc.alpha_icw[0], s_gpu.rc.color_ocw[0], s_gpu.rc.alpha_ocw[0],
+                         s_gpu.rc.final0, s_gpu.rc.final1, s_gpu.texs[0].color, use_rgb, use_a, textured, in_textured, s_gpu.texs[0].valid, s_gpu.texs[0].offset, s_gpu.texs[0].palette);
+             }
+         }
+     }
+     if (textured && s_gpu.texs[0].valid) {
+-        tex.offset = s_gpu.texs[0].offset;
+-        tex.width  = s_gpu.texs[0].width;
+-        tex.height = s_gpu.texs[0].height;
+-        tex.pitch  = s_gpu.texs[0].pitch;
+-        tex.color  = s_gpu.texs[0].color;
+-        tex.addr_u = s_gpu.texs[0].addr_u;
+-        tex.addr_v = s_gpu.texs[0].addr_v;
+-        tex.levels = s_gpu.texs[0].pitch ? 1 : s_gpu.texs[0].levels;
+-        tex.filter = s_gpu.texs[0].filter;
+-        tex.palette = s_gpu.texs[0].palette;
+-        tex.use_mask = (use_rgb ? 1u : 0u) | (use_a ? 2u : 0u);
+-        batch.texture = &tex;
+-    }
++        tex->offset = s_gpu.texs[0].offset;
++        tex->width  = s_gpu.texs[0].width;
++        tex->height = s_gpu.texs[0].height;
++        tex->pitch  = s_gpu.texs[0].pitch;
++        tex->color  = s_gpu.texs[0].color;
++        tex->addr_u = s_gpu.texs[0].addr_u;
++        tex->addr_v = s_gpu.texs[0].addr_v;
++        tex->levels = s_gpu.texs[0].pitch ? 1 : s_gpu.texs[0].levels;
++        tex->filter = s_gpu.texs[0].filter;
++        tex->palette = s_gpu.texs[0].palette;
++        tex->use_mask = (use_rgb ? 1u : 0u) | (use_a ? 2u : 0u);
++        return tex;
++    }
++    return NULL;
++}
++
++static void backend_flush(int textured)
++{
++    Nv2aSurface surf;
++    Nv2aRenderState rs;
++    Nv2aTexture tex;
++    Nv2aBatch batch;
++
++    if (!s_bcount) { g_dbg_flush0++; return; }
++    current_surface(&surf);
++    current_render_state(&rs);
++    batch.vertices = s_bverts;
++    batch.count = s_bcount;
++    batch.texture = backend_texture(textured, s_bcount, &tex);
++    batch.state = &rs;
+     s_backend->draw(&surf, &batch);
+     s_gpu.tris_drawn += s_bcount / 3;
+     s_bcount = 0;
+@@ -3088,11 +3094,129 @@
+     s_xf_o[2] = of[2];
+ }
+ 
++/* Hand a complete programmable batch to a shader-capable backend. Attribute conversion is shared with the
++ * interpreter, but only registers read by the program are gathered. The GPU executes the program and clips
++ * the original triangles. Unsupported programs and diagnostic runs fall back to the existing CPU path. */
++static float *s_program_inputs, *s_program_triangles;
++static size_t s_program_inputs_capacity, s_program_triangles_capacity;
++
++static int grow_program_buffer(float **buffer, size_t *capacity, size_t bytes)
++{
++    if (bytes > *capacity) {
++        float *p = (float *)realloc(*buffer, bytes);
++        if (!p) return 0;
++        *buffer = p;
++        *capacity = bytes;
++    }
++    return 1;
++}
++
++static void program_triangle(float **dst, size_t stride, uint32_t a, uint32_t b, uint32_t c)
++{
++    memcpy(*dst, s_program_inputs + a * stride, stride * sizeof(float)); *dst += stride;
++    memcpy(*dst, s_program_inputs + b * stride, stride * sizeof(float)); *dst += stride;
++    memcpy(*dst, s_program_inputs + c * stride, stride * sizeof(float)); *dst += stride;
++}
++
++static int backend_program_batch(void)
++{
++    Nv2aVshProgram program;
++    Nv2aProgramBatch batch;
++    Nv2aSurface surf;
++    Nv2aRenderState rs;
++    Nv2aTexture tex;
++    uint32_t n = s_gpu.idx_count, i, a, attributes[NV2A_VSH_INPUTS], count;
++    size_t stride;
++    float *dst;
++    static int enabled = -1;
++
++    if (!s_backend || !s_backend->draw_program || !batch_uses_program()
++            || (s_backend->program_enabled && !s_backend->program_enabled())) return 0;
++    if (enabled < 0) {
++        const char *near_z = getenv("RECOMP_CLIP_NEAR_Z");
++        enabled = !(near_z && near_z[0] == '0')
++            && !getenv("RECOMP_VSH_TRACE") && !getenv("RECOMP_FRAME_TRACE");
++    }
++    if (!enabled || !nv2a_vsh_program_view(&program) || !program.input_mask
++            || program.constants[59][2] != 0.0f) return 0;
++
++    switch (s_gpu.prim) {
++    case NV_PRIM_TRIANGLES: count = (n / 3) * 3; break;
++    case NV_PRIM_TRIANGLE_STRIP: case NV_PRIM_TRIANGLE_FAN: case NV_PRIM_POLYGON: count = (n - 2) * 3; break;
++    case NV_PRIM_QUADS: count = (n / 4) * 6; break;
++    case NV_PRIM_QUAD_STRIP: count = (n / 2 - 1) * 6; break;
++    default: return 0;
++    }
++    if (!count || n < 3) return 0;
++    batch.input_count = 0;
++    for (a = 0; a < NV2A_VSH_INPUTS; ++a)
++        if (program.input_mask & (1u << a)) attributes[batch.input_count++] = a;
++    stride = 4u * batch.input_count;
++    if (!grow_program_buffer(&s_program_inputs, &s_program_inputs_capacity, n * stride * sizeof(float))) return 0;
++    if (s_gpu.prim != NV_PRIM_TRIANGLES && !grow_program_buffer(&s_program_triangles,
++            &s_program_triangles_capacity, count * stride * sizeof(float))) return 0;
++
++    dst = s_program_inputs;
++    for (i = 0; i < n; ++i) {
++        for (a = 0; a < batch.input_count; ++a) {
++            uint32_t reg = attributes[a];
++            if (!s_gpu.attr[reg].size) memcpy(dst, s_gpu.imm_attr[reg], 4 * sizeof(float));
++            else fetch_attr(&s_gpu.attr[reg], s_gpu.idx[i], dst);
++            dst += 4;
++        }
++    }
++
++    dst = s_program_triangles;
++    switch (s_gpu.prim) {
++    case NV_PRIM_TRIANGLES: break;
++    case NV_PRIM_TRIANGLE_STRIP:
++        for (i = 0; i + 2 < n; ++i) program_triangle(&dst, stride, i, i + 1, i + 2);
++        break;
++    case NV_PRIM_TRIANGLE_FAN: case NV_PRIM_POLYGON:
++        for (i = 1; i + 1 < n; ++i) program_triangle(&dst, stride, 0, i, i + 1);
++        break;
++    case NV_PRIM_QUADS:
++        for (i = 0; i + 3 < n; i += 4) {
++            program_triangle(&dst, stride, i, i + 1, i + 2);
++            program_triangle(&dst, stride, i, i + 2, i + 3);
++        }
++        break;
++    case NV_PRIM_QUAD_STRIP:
++        for (i = 0; i + 3 < n; i += 2) {
++            program_triangle(&dst, stride, i, i + 1, i + 3);
++            program_triangle(&dst, stride, i, i + 3, i + 2);
++        }
++        break;
++    }
++
++    current_surface(&surf);
++    current_render_state(&rs);
++    if (surf.bytes_per_pixel != 4 && surf.bytes_per_pixel != 2) return 0;
++    batch.vertices = s_gpu.prim == NV_PRIM_TRIANGLES ? s_program_inputs : s_program_triangles;
++    batch.count = count;
++    batch.program = &program;
++    batch.texture = backend_texture(1, count, &tex);
++    batch.state = &rs;
++    batch.uv_scale[0] = batch.uv_scale[1] = 1.0f;
++    if (tex_size_from_format(s_gpu.texs[0].color)) {
++        batch.uv_scale[0] = (float)s_gpu.texs[0].width;
++        batch.uv_scale[1] = (float)s_gpu.texs[0].height;
++    }
++    if (!s_backend->draw_program(&surf, &batch)) return 0;
++    if (s_gpu.texs[0].valid) note_texture_use();
++    ++s_gpu.batches_program;
++    s_gpu.verts_program += n;
++    s_gpu.tris_drawn += count / 3;
++    note_drawn();
++    return 1;
++}
++
+ static void raster_batch_program(void)
+ {
+     uint32_t i, n = s_gpu.idx_count;
+     unsigned long long t0, t1;
+ 
++    if (backend_program_batch()) return;
+     if (!s_xf && !(s_xf = (Nv2aVshOutput *)calloc(NV_MAX_INDICES, sizeof *s_xf)))
+         return;
+     t0 = pb_ticks();

@@ -18,7 +18,7 @@ The game's Xbox executable is disassembled and translated to C, then built with 
 - An optional hi-res texture pack for stages and menus, installed by Setup or by its own addon (see Installing). The game also reads DDS or PNG files named by hashes of their colors and transparency from `texture_pack` beside the game or in `data\texture_pack`.
 - Custom music: your own `.ogg`, `.mp3`, `.wav` or `.adx` songs in place of any of the game's tracks (see Custom music).
 - Borderless fullscreen, windowed, and a choice of 4:3 or stretched picture.
-- Game speed locked at 60 FPS, because MvC2's speed is tied to its frame rate.
+- Original 60 Hz game updates. macOS and Android can render at a lower FPS to preserve game speed on slower hardware.
 - Controllers through SDL3: Xbox, PlayStation 3/4/5, Switch Pro and most other pads work natively, with no Steam Input or DS4Windows needed. Up to 4 players, hot-plug, rumble and analog triggers.
 - A Setup that copies the game files from your own disc image or folder, a settings program (`config.exe`) with Video, Controls, Textures and Extras tabs, [RecompLauncher](https://recomplauncher.com/sdk) support up to Level 3, and [Decomp Buddy](https://decompbuddy.com) support.
 
@@ -132,6 +132,130 @@ C:\Recomp\MvsC2\extracted      your extracted game files (default.xbe and data)
    ```
 
 5. **Run.** Put a folder or junction named `game` next to `build\Release\mvc2_recomp.exe`, pointing at your extracted files. This developer build needs the Visual C++ runtime and shows FPS in the title bar.
+
+### macOS (Apple silicon)
+
+A developer build runs on macOS through the toolkit's SDL2 path, drawing on the GPU with OpenGL
+(`src/gpu_backend_gl.c`, the counterpart of the D3D11 renderer, at the original render scale). The F1 and Esc menus,
+lobby rooms, LAN search, borders, the texture pack, sprite filters and custom music are Windows-only for now and are
+switched off. `RECOMP_GPU=0` draws on the CPU instead, which is too slow to play.
+
+You need the Xcode command line tools, CMake, Homebrew's `sdl2` (or `sdl2-compat`) and `libepoxy`, Python 3 with
+`capstone`, and your own copy of the game. The layout is the same as on Windows, beside this repo:
+`../tools/xboxrecomp` and `../MvsC2/extracted`.
+
+```sh
+brew install cmake sdl2 libepoxy
+python3 -m venv ../tools/venv && ../tools/venv/bin/pip install capstone
+git clone https://github.com/sp00nznet/xboxrecomp ../tools/xboxrecomp
+git -C ../tools/xboxrecomp checkout f0f8a46
+for p in patches/*.patch; do git -C ../tools/xboxrecomp apply --ignore-whitespace --whitespace=nowarn "$PWD/$p"; done
+PYTHON=../tools/venv/bin/python scripts/regen.sh      # about 5 minutes
+cmake -S . -B build_mac -DCMAKE_BUILD_TYPE=Release
+cmake --build build_mac -j
+ln -s "$PWD/../MvsC2/extracted" build_mac/game
+build_mac/mvc2_recomp
+```
+
+Settings and saves go to `~/Library/Application Support/MvC2Recomp`.
+
+The window opens on the Space you are on and comes to the front. To start it beside other work without it taking
+focus (test runs), add `RECOMP_WINDOW_BACKGROUND=1 SDL_MAC_BACKGROUND_APP=1`.
+
+The disc has one empty folder, `media/sounds`, and the game's sound engine does not start without it: no sound
+effects or voices, only the music. Some extraction tools leave it out or write it as an empty file; on macOS and
+Android the game puts the folder back itself when it starts.
+
+### Android (64-bit ARM)
+
+`scripts/build-android.sh` builds a sideloadable APK for Android 5.1 (API 22) and later, with the same OpenGL renderer
+on OpenGL ES 3.0. The APK carries no game files (about 10 MB). Copy your game folder (the one with `default.xbe`)
+anywhere on the device, an SD card included, e.g. `MvC2/game`. On its first start the app asks for Android's "All
+files access" and then for that folder, with the system's folder picker; it remembers it, and keeps settings and saves
+in `data/` beside it, so they survive reinstalling the app. On older Android devices that restrict direct writes to an
+SD card, the game reads the selected folder and keeps writable data in the app's files folder. DEBUG > *Game folder* in the launcher menu makes the next
+start ask again (after moving the folder to an SD card, say); so does the folder going missing. `--embed-game` builds
+the old way instead: the APK carries your copy of the game and copies it to the app's own files folder on the first
+start, so such an APK is for your own devices only: never share it. It is 64-bit only: the game needs the
+whole 4 GB Xbox address space, which a 32-bit process cannot hold, so 32-bit devices (older Fire TV Sticks among them)
+cannot run it.
+
+You need what the macOS build needs (the patched toolkit and a regenerated `src/recomp/gen`), plus the Android SDK
+and NDK (`ANDROID_HOME`, or `~/Library/Android/sdk`), Android Studio's JDK (or `JAVA_HOME`), and the SDL2 2.32 source in `../tools/SDL2`
+(or `SDL2_SOURCE_DIR`). Gradle is downloaded if `GRADLE` does not name one.
+
+```sh
+scripts/build-android.sh                  # build_android/MvC2Recomp.apk; --debuggable for LLDB
+                                          # --embed-game [--game-dir DIR]: put the game in the APK
+adb install -r build_android/MvC2Recomp.apk
+```
+
+A touchscreen gets on-screen controls (a floating d-pad and the pad's buttons); a TV remote's center, back, play and
+menu buttons are A, B, Start and Back. Developer switches go in `env.txt` beside the game folder (in the app's
+files folder with `--embed-game`), one `KEY=VALUE` a line, and the log goes to logcat with the
+tag `MvC2`. The top-left corner shows rendered FPS and the game's update rate (`MVC2_FPS=0` hides it).
+
+**Launcher menu (macOS and Android).** Hold Start for a second (on any controller, Enter on a keyboard, or the touch
+START button) and a menu opens over the paused game: Up/Down choose, Left/Right change, A/Enter confirms, B/Esc/Back
+closes. It works the same with a controller, the keyboard, a TV remote or the touch buttons, and lists every
+gamepad connected (they are picked up as they are plugged in, up to four; one SDL has no mapping for gets the
+common layout). Android motion sensors and the Fire TV remote do not occupy gamepad slots. A quick tap of Start
+still reaches the game, when it is let go. Settings, kept in
+`data/launcher.ini`:
+- *Resolution*: 100, 75, 50 or 25% of the game's 640x480, stretched to the screen. It only saves GPU work and the
+  copy of each frame back to the CPU: on a Galaxy A53 most of a frame's cost is on the CPU, so it gains a few fps at
+  best; a cool phone already runs at 55-60 at 100%.
+- *Frame skip*: Auto (up to 60), or shortcuts for 30, 20 and 15 rendered FPS at normal game speed. Off during netplay.
+- *Target FPS*: select any render rate from 1 to 60 FPS with Left/Right, or cycle the frame-skip presets with A.
+  The offline game updates against an absolute 60 Hz clock and skips extra draws if it falls behind. This prioritizes
+  the original game speed even when the device cannot render every frame. Applies on resume and is disabled during
+  netplay. `MVC2_REALTIME=0` restores the original offline vblank wait for comparison.
+- *Team 1 / Team 2 fighters*: 3, 2 or 1 a side (3v3, 2v3, 2v2, 1v1...). Everyone still picks three; the picks past
+  the team's size start the fight knocked out and sit it out. Applies from the next fight.
+- *Controllers*: one per team (as always), or **one per fighter**: each fighter has its own player. By default the
+  players go in order over the fighters that play, team 1's first (3v1: players 1-3 against player 4 or the CPU; 2v2:
+  1 and 2 against 3 and 4; a fighter left over shares its team's first player); the *Fighter players* page sets any
+  fighter (in pick order) to any player. Whoever's fighter is on point plays; when a
+  partner is tagged in, its player takes over. A player whose fighter is off screen calls it in as an assist with
+  L1 (the assist itself plays on its own), and tags it in with R1; *Partner assist* and *Partner tag* choose other
+  buttons (L1 and R1 are the Xbox pad's Black and White: BK and W on the touch overlay). During a hyper combo the
+  next fighter's player can enter their own hyper combo command to perform a Delayed Hyper Combo (DHC), using the
+  normal timing and meter requirements. The game reads an assist
+  together with the point fighter's stick (quarter circle forward + assist is a snapback, toward + assist while
+  guarding a Variable Counter, each costing a meter level), so for the moment a partner's assist is sent the point's
+  stick is held neutral. On character select, only the player assigned to the current fighter controls the team's
+  cursor and chooses its assist type. Control passes to the next fighter's player after both choices. In other
+  menus both of a team's controllers work as that team.
+
+- *Player inputs* (a page of its own): what plays each player: Auto (gamepad n plays player n, and the keyboard and touch buttons
+  player 1, as before), Keyboard (the keyboard and the touch buttons), Gamepad 1-4 (as the menu lists them) or None.
+  Highlight a player, press A or Enter, then press a button on the gamepad you want to bind. Left/Right still selects
+  input sources manually. Bindings follow the selected controller through hot-plugging and are saved by device identity.
+  Identical controllers without unique serial numbers use their saved slot to distinguish them. The list under it
+  shows which players each connected gamepad plays.
+
+- *Debug* (a page of its own): *Unlock all characters*, the same switch as the Windows F1 menu's "Unlock everything"
+  (every character, extra colour, stage and gallery artwork, without changing the save). Here it applies at once.
+  *Vertex shaders* selects GPU translation or the original CPU interpreter when you resume.
+- *Quit game*: saves the launcher settings and closes the game.
+
+`MVC2_TEAM_SIZE=<team 1>,<team 2>` and `MVC2_PAD_PER_FIGHTER=1` set the same two on any platform (the Windows F1 menu
+does not have them yet). Neither applies in a netplay session.
+
+`MVC2_RESOLUTION` (percent), `MVC2_FRAMESKIP` (0–3) and `MVC2_TARGET_FPS` (1–60, takes precedence over frame skip) override the file.
+
+The GL renderer translates NV2A vertex programs into GLSL and caches them, so the GPU performs the vertex arithmetic
+as well as rasterization. Unsupported programs and interpreter diagnostics automatically use the CPU interpreter.
+The GPU path is the default everywhere. MvC2 changes the vertex constants between most of its small draws, so each
+draw carries many sets of them, only the registers its program reads, in a uniform buffer used as a ring; batches
+merge whatever their constants. In a fight on a Galaxy A53 that holds 60 fps against 54 with the CPU interpreter.
+(A first version gave each set of constants its own draw, and phones and the Fire TV ran slower with it, so the
+CPU path was the Android default; the Fire TV has not been measured since.) `MVC2_GPU_VSH=1` and
+`MVC2_GPU_VSH=0` choose the GPU or the CPU path. `MVC2_GPU_VSH_VERIFY=1` checks sampled GPU outputs against the interpreter.
+
+On macOS and Android the game's threads run on several cores at once, which the console never did. The CRI
+middleware that streams the game's files and music counts on that for its locking, so its lock is made real there
+(`src/mvc2_cri_lock.c`, applied by `scripts/patch_gen.ps1`); without it the game froze within a minute or so.
 
 ### Installer
 

@@ -1,0 +1,161 @@
+diff --git a/src/input/xinput_device.c b/src/input/xinput_device.c
+--- a/src/input/xinput_device.c
++++ b/src/input/xinput_device.c
+@@ -628,6 +628,113 @@
+ #define XBOX_INPUT_PAD0     2
+ volatile int xbox_input_assign[XBOX_MAX_CONTROLLERS] = { XBOX_INPUT_AUTO, XBOX_INPUT_AUTO, XBOX_INPUT_AUTO, XBOX_INPUT_AUTO };
+ 
++/* Button bindings follow the controller's SDL instance during a session and its GUID/serial across launches.
++ * The saved slot breaks ties between identical controllers that do not expose a serial number. */
++static char g_binding[XBOX_MAX_CONTROLLERS][112];
++static SDL_JoystickID g_bound_instance[XBOX_MAX_CONTROLLERS] = { -1, -1, -1, -1 };
++static int g_bound_slot[XBOX_MAX_CONTROLLERS] = { -1, -1, -1, -1 };
++
++static SDL_JoystickID pad_instance(SDL_GameController *pad)
++{
++    return pad ? SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(pad)) : -1;
++}
++
++static void pad_identity(SDL_GameController *pad, char *out, size_t n)
++{
++    char guid[33];
++    const char *serial;
++    if (!pad) { out[0] = 0; return; }
++    SDL_JoystickGetGUIDString(SDL_JoystickGetGUID(SDL_GameControllerGetJoystick(pad)), guid, sizeof guid);
++    serial = SDL_GameControllerGetSerial(pad);
++    snprintf(out, n, "%s%s%s", guid, serial && *serial ? ":" : "", serial ? serial : "");
++    out[strcspn(out, "\r\n")] = 0;
++}
++
++void xbox_InputSetBinding(int port, const char *identity)
++{
++    if (port < 0 || port >= XBOX_MAX_CONTROLLERS) return;
++    pthread_mutex_lock(&g_pad_lock);
++    snprintf(g_binding[port], sizeof g_binding[port], "%s", identity);
++    g_bound_instance[port] = -1;
++    g_bound_slot[port] = xbox_input_assign[port] - XBOX_INPUT_PAD0;
++    pthread_mutex_unlock(&g_pad_lock);
++}
++
++void xbox_InputGetBinding(int port, char *out, size_t n)
++{
++    if (!n) return;
++    out[0] = 0;
++    if (port < 0 || port >= XBOX_MAX_CONTROLLERS) return;
++    pthread_mutex_lock(&g_pad_lock);
++    snprintf(out, n, "%s", g_binding[port]);
++    pthread_mutex_unlock(&g_pad_lock);
++}
++
++int xbox_InputBindPad(int port, SDL_JoystickID id)
++{
++    int i, slot;
++    if (port < 0 || port >= XBOX_MAX_CONTROLLERS || id < 0) return -1;
++    pthread_mutex_lock(&g_pad_lock);
++    for (slot = 0; slot < XBOX_MAX_CONTROLLERS; ++slot)
++        if (pad_instance(g_pads[slot]) == id) break;
++    if (slot == XBOX_MAX_CONTROLLERS) { pthread_mutex_unlock(&g_pad_lock); return -1; }
++    for (i = 0; i < XBOX_MAX_CONTROLLERS; ++i) {
++        if (i != port && xbox_input_assign[i] == XBOX_INPUT_PAD0 + slot) {
++            xbox_input_assign[i] = XBOX_INPUT_NONE;
++            g_binding[i][0] = 0;
++            g_bound_instance[i] = -1;
++            g_bound_slot[i] = -1;
++        }
++    }
++    xbox_input_assign[port] = XBOX_INPUT_PAD0 + slot;
++    g_bound_instance[port] = id;
++    g_bound_slot[port] = slot;
++    pad_identity(g_pads[slot], g_binding[port], sizeof g_binding[port]);
++    pthread_mutex_unlock(&g_pad_lock);
++    return slot;
++}
++
++static void restore_bindings(void)
++{
++    int taken[XBOX_MAX_CONTROLLERS] = {0};
++    char identity[XBOX_MAX_CONTROLLERS][sizeof g_binding[0]];
++    int i, j;
++    for (j = 0; j < XBOX_MAX_CONTROLLERS; ++j) pad_identity(g_pads[j], identity[j], sizeof identity[j]);
++    /* Resolve live instances first, so two identical gamepads never swap assignments on a rescan. */
++    for (i = 0; i < XBOX_MAX_CONTROLLERS; ++i) {
++        if (!g_binding[i][0]) continue;
++        xbox_input_assign[i] = XBOX_INPUT_NONE;
++        for (j = 0; j < XBOX_MAX_CONTROLLERS; ++j) {
++            if (!taken[j] && g_pads[j] && pad_instance(g_pads[j]) == g_bound_instance[i]) {
++                xbox_input_assign[i] = XBOX_INPUT_PAD0 + j;
++                g_bound_slot[i] = j;
++                taken[j] = 1;
++                break;
++            }
++        }
++    }
++    for (i = 0; i < XBOX_MAX_CONTROLLERS; ++i) {
++        if (!g_binding[i][0] || xbox_input_assign[i] != XBOX_INPUT_NONE) continue;
++        j = g_bound_slot[i];
++        if (j < 0 || j >= XBOX_MAX_CONTROLLERS || taken[j] || strcmp(identity[j], g_binding[i])) {
++            for (j = 0; j < XBOX_MAX_CONTROLLERS; ++j)
++                if (!taken[j] && !strcmp(identity[j], g_binding[i])) break;
++        }
++        if (j < XBOX_MAX_CONTROLLERS) {
++            xbox_input_assign[i] = XBOX_INPUT_PAD0 + j;
++            g_bound_instance[i] = pad_instance(g_pads[j]);
++            g_bound_slot[i] = j;
++            taken[j] = 1;
++        }
++    }
++    /* Explicit bindings take precedence over an old manual assignment to the same numbered slot. */
++    for (i = 0; i < XBOX_MAX_CONTROLLERS; ++i) {
++        j = xbox_input_assign[i] - XBOX_INPUT_PAD0;
++        if (!g_binding[i][0] && j >= 0 && j < XBOX_MAX_CONTROLLERS && taken[j])
++            xbox_input_assign[i] = XBOX_INPUT_NONE;
++    }
++}
++
+ /* The controller port dwPort reads, or -1; *kb set when it reads the keyboard. */
+ static int assigned_elsewhere(DWORD dwPort, int what)
+ {
+@@ -688,6 +795,12 @@
+     for (j = 0; j < SDL_NumJoysticks() && k < XBOX_MAX_CONTROLLERS; j++) {
+         SDL_JoystickID id = SDL_JoystickGetDeviceInstanceID(j);
+         int open = 0;
++#ifdef __ANDROID__
++        const char *name = SDL_JoystickNameForIndex(j);
++        /* Android exposes motion sensors and television remotes as joysticks. The remote already
++         * works as keyboard input and neither device should claim one of the four gamepad slots. */
++        if (name && (strstr(name, "Accelerometer") || strstr(name, "Fire TV Remote"))) continue;
++#endif
+         for (i = 0; i < k; i++)
+             if (SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(g_pads[i])) == id) open = 1;
+         if (open)
+@@ -704,6 +817,7 @@
+     }
+     for (i = 0; i < XBOX_MAX_CONTROLLERS; i++)
+         g_controller_connected[i] = g_pads[i] != NULL;
++    restore_bindings();
+ }
+ 
+ static void open_controllers(void)
+@@ -748,6 +862,9 @@
+     /* Keep the default SIGINT/SIGTERM: SDL would turn them into an SDL_QUIT
+      * that nothing reads without a window, and Ctrl-C would stop working. */
+     SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
++#ifdef __ANDROID__
++    SDL_SetHintWithPriority(SDL_HINT_ACCELEROMETER_AS_JOYSTICK, "0", SDL_HINT_OVERRIDE);
++#endif
+     if (!SDL_WasInit(SDL_INIT_GAMECONTROLLER))
+         SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER);
+     open_controllers();
+diff --git a/src/video/fb_present_sdl.c b/src/video/fb_present_sdl.c
+--- a/src/video/fb_present_sdl.c
++++ b/src/video/fb_present_sdl.c
+@@ -438,7 +438,8 @@
+          * the loop. */
+         if (SDL_WaitEventTimeout(&ev, (shown_seq && !overlay_up) ? 100 : 16)) {
+             do {
+-                if (ev.type == SDL_CONTROLLERDEVICEADDED || ev.type == SDL_CONTROLLERDEVICEREMOVED)
++                if (ev.type == SDL_JOYDEVICEADDED || ev.type == SDL_JOYDEVICEREMOVED
++                        || ev.type == SDL_CONTROLLERDEVICEADDED || ev.type == SDL_CONTROLLERDEVICEREMOVED)
+                     xbox_InputSdlDeviceEvent(&ev);   /* pads plugged in or pulled out while running */
+                 if (xbox_fbsdl_event_hook)
+                     xbox_fbsdl_event_hook(&ev);

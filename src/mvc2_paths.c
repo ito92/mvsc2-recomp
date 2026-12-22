@@ -21,6 +21,10 @@ const char *mvc2_data_dir(void)
             strcpy(dir, ".\\data");
         else
             strcpy(slash, "\\data");
+#elif defined(__ANDROID__)
+        if (!GetEnvironmentVariableA("MVC2_DATA_DIR", dir, sizeof dir) || !dir[0])
+            strcpy(dir, ".\\data");
+        (void)slash;
 #else
         if (GetEnvironmentVariableA("LOCALAPPDATA", dir, MAX_PATH - 20) && dir[0])
             strcat(dir, "\\MvC2Recomp");

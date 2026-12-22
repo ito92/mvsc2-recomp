@@ -181,6 +181,12 @@ void mvc2_kick_flush_wait(uint32_t regs)
     LARGE_INTEGER a, b;
     static int spin = -1;
     static int yield = -1;
+#if !defined(_WIN32)
+    /* POSIX: the event the pushbuffer thread sets as it clears the bit (toolkit patch 0045), made here on first use.
+     * Without it this wait yielded in a loop, a fast core kept busy for as long as the pushbuffer thread worked
+     * (70% of the time in a phone fight), and a phone that heats up lowers its clocks. */
+    if (!g_nv2a_flush_event && !getenv("MVC2_KICK_YIELD")) g_nv2a_flush_event = CreateEventA(NULL, FALSE, FALSE, NULL);
+#endif
     if (spin < 0) spin = getenv("RECOMP_KICK_SPIN") != NULL;   /* the old bare loop, to compare */
     if (yield < 0) yield = getenv("MVC2_KICK_YIELD") != NULL;  /* the yielding loop before 1.1.0, to compare */
     if (spin || !(*fl & 0x10000u)) return;
@@ -255,6 +261,11 @@ int mvc2_gpu_drain(unsigned ms)
 void mvc2_kick_put(uint32_t blk, uint32_t put)
 {
     s_kick_blk = blk; s_kick_put = put;
+    /* Wake the pushbuffer thread now that PUT is written. KickOff's entry hint (recomp_kick_fast) signals it before
+     * the flush wait, while it is still executing the previous segment, so that wake was spent; it then cleared the
+     * flush bit, found PUT not yet moved, and slept out its 1 ms timeout with the segment waiting. At 25-40 kicks a
+     * fight frame that was most of a frame on a phone, with both threads idle. */
+    if (g_nv2a_kick_event) SetEvent((HANDLE)g_nv2a_kick_event);
     static int on = -1;
     static uint32_t prev;
     static unsigned waits, timeouts;

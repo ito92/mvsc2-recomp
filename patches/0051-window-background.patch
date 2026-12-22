@@ -1,0 +1,40 @@
+diff --git a/src/video/fb_present_sdl.c b/src/video/fb_present_sdl.c
+--- a/src/video/fb_present_sdl.c
++++ b/src/video/fb_present_sdl.c
+@@ -54,7 +54,10 @@
+ 
+ /* Started from a terminal, the process is not a foreground app, and its window can open on another Space (behind a
+  * full-screen terminal, say) with focus left where it was. Make it a regular app, bring it to the front and let the
+- * window follow the active Space, so it opens where the player is looking. Plain objc_msgSend, no Objective-C file. */
++ * window follow the active Space, so it opens where the player is looking. Plain objc_msgSend, no Objective-C file.
++ * RECOMP_WINDOW_BACKGROUND=1 (test runs beside other work; with SDL_MAC_BACKGROUND_APP=1, which keeps SDL from
++ * activating it too): the window still opens on the active Space, in front, but the app is not activated and the
++ * window takes no focus. */
+ static void fbwin_bring_forward(SDL_Window *win)
+ {
+     typedef id (*msg_id)(id, SEL);
+@@ -65,8 +68,10 @@
+     typedef void (*msg_void_ulong)(id, SEL, unsigned long);
+     SDL_SysWMinfo info;
+     id app = ((msg_id)objc_msgSend)((id)objc_getClass("NSApplication"), sel_registerName("sharedApplication"));
++    const char *bg_env = getenv("RECOMP_WINDOW_BACKGROUND");
++    int background = bg_env && bg_env[0] && bg_env[0] != '0';
+ 
+-    if (app) {
++    if (app && !background) {
+         ((msg_void_long)objc_msgSend)(app, sel_registerName("setActivationPolicy:"), 0);   /* Regular */
+         ((msg_void_bool)objc_msgSend)(app, sel_registerName("activateIgnoringOtherApps:"), YES);
+     }
+@@ -77,9 +82,10 @@
+         b |= 1ul << 1;      /* NSWindowCollectionBehaviorMoveToActiveSpace */
+         b |= 1ul << 8;      /* NSWindowCollectionBehaviorFullScreenAuxiliary: may sit over a full-screen app */
+         ((msg_void_ulong)objc_msgSend)(w, sel_registerName("setCollectionBehavior:"), b);
+-        ((msg_void_id)objc_msgSend)(w, sel_registerName("makeKeyAndOrderFront:"), (id)0);
++        if (background) ((msg_void_id)objc_msgSend)(w, sel_registerName("orderFrontRegardless"), (id)0);
++        else ((msg_void_id)objc_msgSend)(w, sel_registerName("makeKeyAndOrderFront:"), (id)0);
+     }
+-    SDL_RaiseWindow(win);
++    if (!background) SDL_RaiseWindow(win);
+ }
+ #endif
+ 

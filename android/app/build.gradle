@@ -1,0 +1,39 @@
+// Packages the libmain.so / libSDL2.so that scripts/build-android.sh builds with the NDK, and the game folder it
+// stages; Gradle compiles only SDL's Java glue and this app's activity.
+plugins { id "com.android.application" }
+
+def sdlDir = providers.gradleProperty("sdlDir").get()
+def stage = providers.gradleProperty("stageDir").get()
+
+android {
+    namespace "com.mvc2recomp.game"
+    compileSdk 36
+    defaultConfig {
+        applicationId "com.mvc2recomp.game"
+        minSdk providers.gradleProperty("minSdk").getOrElse("24").toInteger()
+        targetSdk 36
+        versionCode 1
+        versionName providers.gradleProperty("gameVersion").getOrElse("1.0")
+        ndk { abiFilters "arm64-v8a" }
+    }
+    sourceSets {
+        main {
+            java.srcDirs += ["${sdlDir}/android-project/app/src/main/java"]
+            jniLibs.srcDirs = ["${stage}/jniLibs"]
+            assets.srcDirs = ["${stage}/assets"]
+            res.srcDirs += ["${stage}/res"]
+        }
+    }
+    buildTypes {
+        release {
+            signingConfig signingConfigs.debug; minifyEnabled false
+            // scripts/build-android.sh --debuggable: run-as and native stack dumps (debuggerd -b), for diagnosis
+            debuggable providers.gradleProperty("debuggable").getOrElse("false").toBoolean()
+        }
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_11
+        targetCompatibility JavaVersion.VERSION_11
+    }
+    packaging { jniLibs { useLegacyPackaging true } }
+}

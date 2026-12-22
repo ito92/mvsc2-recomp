@@ -81,6 +81,8 @@ static void watch_opponent(const Mvc2Fighter *o)
     s_opp_busy = busy;
 }
 
+static int react_frames(void);
+
 /* The opponent's move once the bot has had time to notice it, else NULL. */
 static const Mvc2Move *opp_move_noticed(void)
 {
@@ -412,7 +414,7 @@ int mvc2_bot_net_input(int side, uint32_t *in) { return pick_step(side, in) || b
 #define SEL_COL      0x005C9DC4u
 #define SEL_ROW      0x005C9DC6u
 #define SEL_GRID     0x002E3FC8u
-#define SEL_PICKS    0x005C9DC2u   /* + player: bits 0-2 a member picked, 4-6 its assist chosen (sub_00170810) */
+#define SEL_PICKS    MVC2_SELECT_PICKS
 #define F_LOADCHAR   0x548
 static int s_team[2][3] = { { -1, -1, -1 }, { -1, -1, -1 } }, s_team_random, s_team_drawn, s_team_loading;
 static uint32_t s_team_seed = 1, s_team_match;

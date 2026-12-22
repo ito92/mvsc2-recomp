@@ -34,6 +34,50 @@ Edit-Sub 'sub_002893C0' 'mvc2_kick_flush_wait' {
   param($c)
   return (Sub1 $c '(loc_00289400: ;(\r?\n))' ('$1    { extern void mvc2_kick_flush_wait(uint32_t); mvc2_kick_flush_wait(eax); }$2') 'flush_wait')
 }
+# CRI lock (src/mvc2_cri_lock.c): the middleware's lock and unlock (sub_00208140/sub_00208160) only count, and nothing
+# reads the count: on the console's one CPU its stream ring buffers are safe because its threads never run at once.
+# With the guest threads on several cores (macOS, Android) a ring could be read and written at the same time, and the
+# game halted in sub_00200F20 when its check found the ring inconsistent. A real lock around each ring operation there.
+Edit-Sub 'sub_00208140' 'mvc2_cri_lock' {
+  param($c)
+  return (Sub1 $c '(loc_00208140: ;(\r?\n))' ('$1    { extern void mvc2_cri_lock(void); mvc2_cri_lock(); }$2') 'cri lock')
+}
+Edit-Sub 'sub_00208160' 'mvc2_cri_unlock' {
+  param($c)
+  return (Sub1 $c '(loc_00208160: ;(\r?\n))' ('$1    { extern void mvc2_cri_unlock(void); mvc2_cri_unlock(); }$2') 'cri unlock')
+}
+# A ring operation locked on its own was not enough: the game's loader runs the middleware's file server on the main
+# thread (sub_001FF8C0 -> sub_002029B0 -> sub_002023C0, a read: take a chunk, use it, give it back) while the server
+# thread runs the same servers (sub_00205200), and between taking a chunk and giving it back the other thread had moved
+# the ring. On the console the two never overlap. So the same lock is held across each of them: the server dispatch,
+# the file server, and its step. They never wait for another thread, so holding it there cannot deadlock.
+Edit-Sub 'sub_00205200' 'sub_00205200_cri' {
+  param($c)
+  return (Sub1 $c '(void sub_00205200\(void\)\r?\n\{)' ('static void sub_00205200_cri(void);' + "`n" + 'void sub_00205200(void) { extern void mvc2_cri_lock(void), mvc2_cri_unlock(void); mvc2_cri_lock(); sub_00205200_cri(); mvc2_cri_unlock(); }' + "`n" + 'static void sub_00205200_cri(void)' + "`n" + '{') 'svm exec')
+}
+Edit-Sub 'sub_001FF8C0' 'sub_001FF8C0_cri' {
+  param($c)
+  return (Sub1 $c '(void sub_001FF8C0\(void\)\r?\n\{)' ('static void sub_001FF8C0_cri(void);' + "`n" + 'void sub_001FF8C0(void) { extern void mvc2_cri_lock(void), mvc2_cri_unlock(void); mvc2_cri_lock(); sub_001FF8C0_cri(); mvc2_cri_unlock(); }' + "`n" + 'static void sub_001FF8C0_cri(void)' + "`n" + '{') 'file server')
+}
+Edit-Sub 'sub_002023C0' 'sub_002023C0_cri' {
+  param($c)
+  return (Sub1 $c '(void sub_002023C0\(void\)\r?\n\{)' ('static void sub_002023C0_cri(void);' + "`n" + 'void sub_002023C0(void) { extern void mvc2_cri_lock(void), mvc2_cri_unlock(void); mvc2_cri_lock(); sub_002023C0_cri(); mvc2_cri_unlock(); }' + "`n" + 'static void sub_002023C0_cri(void)' + "`n" + '{') 'file read step')
+}
+# The playback side of the same rings: the main thread runs the middleware's stream servers itself (sub_001FF500 ->
+# sub_00204080 -> sub_002038E0, which takes data from a ring, decodes it and gives the space back), as the server
+# and vblank threads do through sub_00205200. Locked for the same reason.
+Edit-Sub 'sub_001FF500' 'sub_001FF500_cri' {
+  param($c)
+  return (Sub1 $c '(void sub_001FF500\(void\)\r?\n\{)' ('static void sub_001FF500_cri(void);' + "`n" + 'void sub_001FF500(void) { extern void mvc2_cri_lock(void), mvc2_cri_unlock(void); mvc2_cri_lock(); sub_001FF500_cri(); mvc2_cri_unlock(); }' + "`n" + 'static void sub_001FF500_cri(void)' + "`n" + '{') 'main stream servers')
+}
+Edit-Sub 'sub_00204080' 'sub_00204080_cri' {
+  param($c)
+  return (Sub1 $c '(void sub_00204080\(void\)\r?\n\{)' ('static void sub_00204080_cri(void);' + "`n" + 'void sub_00204080(void) { extern void mvc2_cri_lock(void), mvc2_cri_unlock(void); mvc2_cri_lock(); sub_00204080_cri(); mvc2_cri_unlock(); }' + "`n" + 'static void sub_00204080_cri(void)' + "`n" + '{') 'stream server')
+}
+Edit-Sub 'sub_002038E0' 'sub_002038E0_cri' {
+  param($c)
+  return (Sub1 $c '(void sub_002038E0\(void\)\r?\n\{)' ('static void sub_002038E0_cri(void);' + "`n" + 'void sub_002038E0(void) { extern void mvc2_cri_lock(void), mvc2_cri_unlock(void); mvc2_cri_lock(); sub_002038E0_cri(); mvc2_cri_unlock(); }' + "`n" + 'static void sub_002038E0_cri(void)' + "`n" + '{') 'stream server step')
+}
 # DrawVerticesUP probe (src/recomp_manual.c, mvc2_dvup_probe): logs who draws what while the frame-trace flag exists.
 Edit-Sub 'sub_002870F0' 'mvc2_dvup_probe' {
   param($c)
@@ -119,6 +163,11 @@ Edit-Sub 'sub_001EC1F0' 'mvc2_net_pad_hook' {
 Edit-Sub 'sub_00285ED0' 'mvc2_net_fast' {
   param($c)
   return (Sub1 $c '(loc_00285ED0: ;\r?\n)' ('$1    { extern int mvc2_net_fast(void); if (mvc2_net_fast()) { esp += 4; return; } } /* mvc2: no vblank wait while re-simulating */' + "`n") 'net vblank')
+}
+# On POSIX the main offline loop uses an absolute 60 Hz host deadline. Only its swap's vblank wait is replaced.
+Edit-Sub 'sub_00285ED0' 'mvc2_offline_vblank_wait' {
+  param($c)
+  return (Sub1 $c '(loc_00285ED0: ;\r?\n)' ('$1    { extern int mvc2_offline_vblank_wait(uint32_t); if (mvc2_offline_vblank_wait(MEM32(esp))) { esp += 4; return; } } /* mvc2: offline host frame pacing */' + "`n") 'offline vblank')
 }
 # D3D KickOff (sub_002893C0) asks for a write-combine flush (NV2A 0x100410 bit 16) and spins until the GPU thread
 # clears it, which it does between commands. A re-simulated frame's draws are skipped, so its kickoffs need not wait.

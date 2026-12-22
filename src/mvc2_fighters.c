@@ -87,6 +87,8 @@ int mvc2_fighter_read(int slot, Mvc2Fighter *o)
 
 /* ---- the F9 panel ---------------------------------------------------------------------------- */
 
+#ifdef _WIN32   /* GDI; on other hosts the F1 menu that toggles it is not built either */
+
 static HWND s_win;
 static int s_on;
 
@@ -220,3 +222,4 @@ void mvc2_fighters_tick(void)
     last = GetTickCount();
     panel_draw();
 }
+#endif /* _WIN32 */
