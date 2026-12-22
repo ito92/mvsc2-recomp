@@ -29,6 +29,8 @@ int  mvc2_room_match_info(char *server, size_t n, char *token, size_t tn, uint32
     (void)server; (void)n; (void)token; (void)tn; (void)match;
     return 0;
 }
+/* mvc2_find.c: no public room server here, so an address is used as typed. */
+void mvc2_public_resolve(const char *addr, char *out, size_t n) { snprintf(out, n, "%s", addr); }
 int  mvc2_room_streaming(void) { return 0; }
 void mvc2_room_upload(uint32_t first, const uint32_t *in01, uint32_t count) { (void)first; (void)in01; (void)count; }
 void mvc2_room_buttons_changed(const char *hex, long long t) { (void)hex; (void)t; }
