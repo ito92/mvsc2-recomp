@@ -73,6 +73,18 @@ int  mvc2_teams_per_fighter(void) { env_once(); return s_per_fighter; }
 
 /* ---- fighters per team ------------------------------------------------------------------------------------------- */
 
+/* The final boss: Abyss's three forms (character IDs 0x18-0x1A, mvc2_fighters.c) are team 2's three members, the next
+ * coming in when one is beaten. Such a team keeps all three whatever its size, and fights one at a time (mvc2_sim.c). */
+int mvc2_teams_boss(int sd)
+{
+    int m;
+    for (m = 0; m < 3; m++) {
+        uint8_t id = FPTR(MVC2_FIGHTER_SLOT(sd, m))[1];
+        if (id >= 0x18 && id <= 0x1A) return 1;
+    }
+    return 0;
+}
+
 static void team_sizes(void)
 {
     int sd, m;
@@ -83,7 +95,7 @@ static void team_sizes(void)
             fprintf(stderr, "[TEAMS] fight: %d v %d\n", s_fight_size[0], s_fight_size[1]);
     }
     for (sd = 0; sd < 2; sd++)
-        for (m = s_fight_size[sd]; m < 3; m++) {   /* kept at 0 the whole fight: the game sets health during the intro */
+        for (m = mvc2_teams_boss(sd) ? 3 : s_fight_size[sd]; m < 3; m++) {   /* kept at 0 the whole fight: the game sets health during the intro */
             uint8_t *p = FPTR(MVC2_FIGHTER_SLOT(sd, m));
             *(int32_t *)(p + MVC2_F_HEALTH) = 0;
             *(int32_t *)(p + MVC2_F_RED) = 0;
@@ -92,15 +104,103 @@ static void team_sizes(void)
 
 /* ---- a controller per fighter ------------------------------------------------------------------------------------ */
 
-static int pad_on(int i) { return RAW(i)[0] == 1; }
+/* Players 5 and 6 (a 3v3 of six people): the Xbox has four controllers, the game four raw entries, so these two are read
+ * here from the toolkit's player ports 4 and 5 (the launcher menu's PLAYER 5 and 6) and turned into entries of the
+ * same kind (mvc2_teams_extra_read), which the routing below treats like the game's. The game never reads them itself:
+ * a fighter of theirs gets their input through its side's entry (1 per team: on point) or its own input record
+ * (simultaneous, mvc2_sim.c). Session recordings and savestate replays keep them with the four. */
+#define NPL 6
+static uint8_t s_xpad[NPL - 4][RAW_STRIDE];
+#define PAD(i) ((i) < 4 ? RAW(i) : s_xpad[(i) - 4])
+
+static int pad_on(int i) { return i >= 0 && i < NPL && PAD(i)[0] == 1; }
+
+uint8_t *mvc2_teams_extra_pad(int i) { return i >= 0 && i < NPL - 4 ? s_xpad[i] : NULL; }
+
+/* The toolkit's pad state (xinput_xbox.h's XBOX_INPUT_STATE). */
+typedef struct { uint32_t packet; uint16_t buttons; uint8_t analog[8]; int16_t lx, ly, rx, ry; } HostPad;
+extern uint32_t xbox_InputGetState(uint32_t port, HostPad *state);
+extern volatile int xbox_input_block;
+
+/* Players 5 and 6 from the toolkit, as the game's pad poll (sub_001F6570) makes an entry: +0 1 when connected, +1 the
+ * pad's type, +8 the buttons (MVC2_IN_*: A LK, B HK, X LP, Y HP, Black KK, White PP, the triggers A1 and A2, Back, Start)
+ * with the d-pad, or the left stick past half way, in the low four bits. Neutral while the launcher menu is up. */
+void mvc2_teams_extra_read(void)
+{
+    static const uint32_t k_analog[8] = { MVC2_IN_LK, MVC2_IN_HK, MVC2_IN_LP, MVC2_IN_HP, MVC2_IN_KK, MVC2_IN_PP,
+                                          MVC2_IN_A1, MVC2_IN_A2 };
+    int i, b;
+    for (i = 0; i < NPL - 4; i++) {
+        HostPad st;
+        uint8_t *e = s_xpad[i];
+        uint32_t in = 0;
+        memset(e, 0, RAW_STRIDE);
+        memset(&st, 0, sizeof st);
+        if (xbox_InputGetState((uint32_t)(4 + i), &st) != 0) continue;
+        e[0] = 1; e[1] = 0x63; e[2] = 1;
+        if (!xbox_input_block) {
+            in = st.buttons & 0xF;
+            if (st.lx > 16384) in |= MVC2_IN_RIGHT;
+            if (st.lx < -16384) in |= MVC2_IN_LEFT;
+            if (st.ly > 16384) in |= MVC2_IN_UP;      /* the toolkit's Y points up */
+            if (st.ly < -16384) in |= MVC2_IN_DOWN;
+            if ((in & (MVC2_IN_UP | MVC2_IN_DOWN)) == (MVC2_IN_UP | MVC2_IN_DOWN)) in &= ~(MVC2_IN_UP | MVC2_IN_DOWN);
+            if ((in & (MVC2_IN_LEFT | MVC2_IN_RIGHT)) == (MVC2_IN_LEFT | MVC2_IN_RIGHT)) in &= ~(MVC2_IN_LEFT | MVC2_IN_RIGHT);
+            for (b = 0; b < 8; b++) if (st.analog[b] > 30) in |= k_analog[b];
+            if (st.buttons & 0x10) in |= MVC2_IN_START;
+            if (st.buttons & 0x20) in |= MVC2_IN_TAUNT;
+        }
+        *(uint32_t *)(e + 8) = in;
+    }
+}
+
+/* An input record (0x18 bytes from 0x600940, mvc2_sim.c) for player 5 or 6, as the game's sub_0001A0E0 makes one from
+ * an entry: +0 the buttons in its own order, +2 the last frame's, +4 those just pressed, +6 those just let go, +0x14 the
+ * controller's number. Built once a frame (mvc2_teams_pad_hook), so the presses are this frame's. */
+static uint8_t s_xrec[NPL - 4][0x18];
+static uint16_t rec_word(uint32_t c)
+{
+    uint16_t w = 0;
+    if (c & 1) w |= 0x2000;
+    if (c & 2) w |= 0x1000;
+    if (c & 4) w |= 0x800;
+    if (c & 8) w |= 0x400;
+    if (c & 0x8000) w |= 0x8000;
+    if (c & 0x4000) w |= 2;
+    if (c & 0x100) w |= 0x200;
+    if (c & 0x200) w |= 0x100;
+    if (c & 0x80) w |= 0x80;
+    if (c & 0x10) w |= 0x40;
+    if (c & 0x20) w |= 0x20;
+    if (c & 0x400) w |= 0x10;
+    if (c & 0x40) w |= 8;
+    if (c & 0x800) w |= 4;
+    return w;
+}
+static void extra_records(void)
+{
+    int i;
+    for (i = 0; i < NPL - 4; i++) {
+        uint8_t *r = s_xrec[i];
+        uint16_t prev = *(uint16_t *)r, now = s_xpad[i][0] == 1 ? rec_word(*(uint32_t *)(s_xpad[i] + 8)) : 0;
+        memset(r, 0, sizeof s_xrec[i]);
+        *(uint16_t *)(r + 0) = now;
+        *(uint16_t *)(r + 2) = prev;
+        *(uint16_t *)(r + 4) = (uint16_t)(now & ~prev);
+        *(uint16_t *)(r + 6) = (uint16_t)(~now & prev);
+        *(uint32_t *)(r + 0x14) = (uint32_t)(4 + i);
+    }
+}
+/* Player 5 or 6's record (pad 4 or 5), or NULL. */
+const uint8_t *mvc2_teams_extra_record(int pad) { return pad >= 4 && pad < NPL ? s_xrec[pad - 4] : NULL; }
 
 /* Which player (controller 0-3) plays each fighter: -1 auto, else that player (the launcher menu's FIGHTER PLAYERS).
- * Auto hands the players out in order over the fighters that play, team 1's first: 3v1 is players 1-3 against 4,
- * 2v2 is 1 and 2 against 3 and 4. A fighter left without a player once the four are given out goes to its team's
- * first fighter's player (3v3: team 2 is all player 4), and so does one sitting out (the team size). */
+ * Auto hands the six players out in order over the fighters that play, team 1's first: 3v3 is players 1-3 against
+ * 4-6, 3v1 1-3 against 4, 2v2 1 and 2 against 3 and 4. A fighter sitting out (the team size) goes to its team's first
+ * fighter's player. */
 static int s_fighter_pad[2][3] = { { -1, -1, -1 }, { -1, -1, -1 } };
 
-void mvc2_teams_set_fighter_player(int sd, int m, int player) { if (sd >= 0 && sd < 2 && m >= 0 && m < 3) s_fighter_pad[sd][m] = player < -1 || player > 3 ? -1 : player; }
+void mvc2_teams_set_fighter_player(int sd, int m, int player) { if (sd >= 0 && sd < 2 && m >= 0 && m < 3) s_fighter_pad[sd][m] = player < -1 || player >= NPL ? -1 : player; }
 int  mvc2_teams_fighter_player(int sd, int m) { return sd >= 0 && sd < 2 && m >= 0 && m < 3 ? s_fighter_pad[sd][m] : -1; }
 
 /* The player auto gives fighter m of team sd, for these team sizes: players in order over the fighters that play,
@@ -113,9 +213,9 @@ int mvc2_teams_auto_player(int sd, int m)
     else { size[0] = s_size[0]; size[1] = s_size[1]; }
     for (t = 0; t < 2; t++)
         for (f = 0; f < 3; f++)
-            map[t][f] = f < size[t] && next < 4 ? next++ : -1;
+            map[t][f] = f < size[t] && next < NPL ? next++ : -1;
     for (t = 0; t < 2; t++) {
-        if (map[t][0] < 0) map[t][0] = 3;   /* (team 1 always has player 1: only team 2 can run out) */
+        if (map[t][0] < 0) map[t][0] = NPL - 1;   /* (team 1 always has player 1: only team 2 can run out) */
         for (f = 1; f < 3; f++) if (map[t][f] < 0) map[t][f] = map[t][0];
     }
     return map[sd][m];
@@ -149,6 +249,8 @@ static int character_select_on(void)
            (state[1] == 3 || (state[1] == 1 && state[2] == 1));
 }
 
+int mvc2_teams_select_on(void) { return character_select_on(); }
+
 /* The same pick owns its assist menu. Only advance once both bits are set.
  * When all three picks are done the last picker retains control until leaving the grid. */
 static int select_member(int sd)
@@ -172,7 +274,7 @@ static void select_input(int sd, uint8_t *entry)
         s_select_wait_release[sd] = 1;
     }
     if (!pad_on(pad)) return;
-    memcpy(entry, RAW(pad), RAW_STRIDE);
+    memcpy(entry, PAD(pad), RAW_STRIDE);
     /* Ignore a button already held by the next picker until they release it. */
     if (s_select_wait_release[sd]) {
         if (*(const uint32_t *)(entry + 8) == 0) s_select_wait_release[sd] = 0;
@@ -254,8 +356,8 @@ static int dhc_target(int sd, int point)
 /* The native game still checks the DHC timing, command and meter. Once its intended next player
  * starts a motion, keep their direction and attack inputs together until the hyper ends or the
  * fighters rotate. In particular L1/R1 are punch/kick shortcuts here, not ordinary assist/tag. */
-static int route_dhc(int sd, int point, int src, DhcControl *control, const uint32_t previous[4],
-                     const uint32_t current[4], uint8_t *entry, uint32_t *in)
+static int route_dhc(int sd, int point, int src, DhcControl *control, const uint32_t previous[NPL],
+                     const uint32_t current[NPL], uint8_t *entry, uint32_t *in)
 {
     const uint32_t command_bits = STICK_BITS | ATTACKS;
     int pad = -1;
@@ -277,25 +379,41 @@ static int route_dhc(int sd, int point, int src, DhcControl *control, const uint
     }
     if (control->claimed) {
         /* Keep Start working from the point controller; gameplay input comes from the DHC player. */
-        memcpy(entry, RAW(pad), RAW_STRIDE);
+        memcpy(entry, PAD(pad), RAW_STRIDE);
         *in = (*in & MVC2_IN_START) | (pin & (command_bits | MVC2_IN_START));
     }
     return 1;
 }
 
+/* per_fighter()'s values from frame to frame, in one place so a debug savestate keeps them (mvc2_teams_state). */
+static struct {
+    int tag_left[2];                        /* frames of a partner's tag still to send */
+    AssistRequest assist[2];
+    uint32_t suppress_assist[2];            /* held point inputs awaiting their physical release */
+    int last_point[2], last_src[2];
+    int neutral;
+    uint32_t tag_bits[2];
+    int prev_trig[NPL], prev_atk[NPL];
+    uint32_t previous[NPL];
+    DhcControl dhc[2];
+} s_pf = { .last_point = { -1, -1 }, .last_src = { -1, -1 }, .neutral = -1,
+           .dhc = { { -1, -1, 0 }, { -1, -1, 0 } } };
+
 static void per_fighter(void)
 {
-    static int tag_left[2];                        /* frames of a partner's tag still to send */
-    static AssistRequest assist[2];
-    static uint32_t suppress_assist[2];             /* held point inputs awaiting their physical release */
-    static int last_point[2] = { -1, -1 }, last_src[2] = { -1, -1 };
-    static int neutral = -1;
-    static uint32_t tag_bits[2];
-    static int prev_trig[4], prev_atk[4];
-    static uint32_t previous[4];
-    static DhcControl dhc[2] = { { -1, -1, 0 }, { -1, -1, 0 } };
-    int trig[4], atk[4];
-    uint32_t current[4];
+#define tag_left s_pf.tag_left
+#define assist s_pf.assist
+#define suppress_assist s_pf.suppress_assist
+#define last_point s_pf.last_point
+#define last_src s_pf.last_src
+#define neutral s_pf.neutral
+#define tag_bits s_pf.tag_bits
+#define prev_trig s_pf.prev_trig
+#define prev_atk s_pf.prev_atk
+#define previous s_pf.previous
+#define dhc s_pf.dhc
+    int trig[NPL], atk[NPL];
+    uint32_t current[NPL];
     uint8_t e[2][RAW_STRIDE];
     int sd, m, i;
     int selecting = !s_fight_frames && character_select_on();
@@ -307,8 +425,8 @@ static void per_fighter(void)
     }
     /* Read every controller's edges, including the point player's. A held button must not become
      * a new assist when its player tags out, and a release while on point must re-arm it. */
-    for (i = 0; i < 4; ++i) {
-        uint32_t pin = pad_on(i) ? *(uint32_t *)(RAW(i) + 8) : 0;
+    for (i = 0; i < NPL; ++i) {
+        uint32_t pin = pad_on(i) ? *(uint32_t *)(PAD(i) + 8) : 0;
         current[i] = pin;
         trig[i] = (pin & k_buttons[s_btn_assist].bit) != 0;
         atk[i] = (pin & k_buttons[s_btn_tag].bit) != 0;
@@ -322,8 +440,8 @@ static void per_fighter(void)
             AssistRequest *request = &assist[sd];
             for (m = 0; m < 3; m++) if (FPTR(MVC2_FIGHTER_SLOT(sd, m))[MVC2_F_ORDER] == 0) point = m;
             src = pad_of(sd, point);
-            memcpy(e[sd], RAW(src), RAW_STRIDE);
-            in = *(uint32_t *)(RAW(src) + 8);
+            memcpy(e[sd], PAD(src), RAW_STRIDE);
+            in = *(uint32_t *)(PAD(src) + 8);
             if (point != last_point[sd] || src != last_src[sd]) {
                 /* An already-held trigger on the incoming controller must not become a new assist
                  * or a simultaneous two-trigger Variable Combination merely because it tagged in. */
@@ -346,7 +464,7 @@ static void per_fighter(void)
                 int pad = pad_of(sd, m), ord = FPTR(MVC2_FIGHTER_SLOT(sd, m))[MVC2_F_ORDER];
                 uint32_t pin;
                 if (m == point || pad == src || !pad_on(pad)) continue;
-                pin = *(uint32_t *)(RAW(pad) + 8);
+                pin = *(uint32_t *)(PAD(pad) + 8);
                 if (ord >= 1 && ord <= 2 && *(const int32_t *)(FPTR(MVC2_FIGHTER_SLOT(sd, m)) + MVC2_F_HEALTH) > 0) {
                     /* The assist button calls their fighter; LP+LK tags in the partner in place 1,
                      * HP+HK the one in place 2. The initial assist frame releases both commands so
@@ -381,7 +499,7 @@ static void per_fighter(void)
                         request->sent = 1;
                         /* If we release a held physical assist to send this request, do not restore it
                          * as a fresh press (especially both triggers together) at the end of the pulse. */
-                        suppress_assist[sd] |= *(uint32_t *)(RAW(src) + 8) & ASSIST_BUTTONS;
+                        suppress_assist[sd] |= *(uint32_t *)(PAD(src) + 8) & ASSIST_BUTTONS;
                     }
                     if (request->pulse) {
                         if (neutral < 0) neutral = !getenv("MVC2_PARTNER_ASSIST_NEUTRAL") || atoi(getenv("MVC2_PARTNER_ASSIST_NEUTRAL"));
@@ -407,9 +525,9 @@ static void per_fighter(void)
                 if (!pad_on(pad) || (seen & (1u << pad))) continue;
                 seen |= 1u << pad;
                 if (first < 0) first = pad;
-                in |= *(uint32_t *)(RAW(pad) + 8);
+                in |= *(uint32_t *)(PAD(pad) + 8);
             }
-            if (first >= 0) { memcpy(e[sd], RAW(first), RAW_STRIDE); *(uint32_t *)(e[sd] + 8) = in; }
+            if (first >= 0) { memcpy(e[sd], PAD(first), RAW_STRIDE); *(uint32_t *)(e[sd] + 8) = in; }
         }
     }
     memcpy(prev_trig, trig, sizeof trig);
@@ -418,17 +536,86 @@ static void per_fighter(void)
     for (i = 0; i < 4; i++) memset(RAW(i), 0, RAW_STRIDE);
     memcpy(RAW(0), e[0], RAW_STRIDE);
     memcpy(RAW(1), e[1], RAW_STRIDE);
+#undef tag_left
+#undef assist
+#undef suppress_assist
+#undef last_point
+#undef last_src
+#undef neutral
+#undef tag_bits
+#undef prev_trig
+#undef prev_atk
+#undef previous
+#undef dhc
+}
+
+/* A simultaneous fight leaves the controllers' entries as they are (mvc2_sim.c gives each fighter its own), but the
+ * game takes entries 0 and 1 for the two sides: Start pressed on entry 1 by a player of team 1 is a challenger for
+ * side 2 ("here comes a new challenger"). Start goes to the entry of the team its player plays on instead: a pause
+ * there, nothing for the other side, and never for a side the CPU plays. */
+static void sim_start(void)
+{
+    uint32_t start[2] = { 0, 0 };
+    int i, sd, m;
+    for (i = 0; i < NPL; i++) {
+        uint32_t *in = (uint32_t *)(PAD(i) + 8);
+        int team = -1;
+        if (!pad_on(i) || !(*in & MVC2_IN_START)) continue;
+        for (sd = 0; sd < 2 && team < 0; sd++)
+            for (m = 0; m < 3; m++) if (player_of(sd, m) == i) { team = sd; break; }
+        if (team < 0 || team == i) continue;     /* no fighter, or already on its team's entry */
+        *in &= ~MVC2_IN_START;
+        start[team] |= MVC2_IN_START;
+    }
+    for (sd = 0; sd < 2; sd++) {
+        int cpu = 0;
+        for (m = 0; m < 3; m++) if (FPTR(MVC2_FIGHTER_SLOT(sd, m))[0x541]) cpu = 1;   /* the CPU's side: no challenge */
+        if (start[sd] && pad_on(sd) && !cpu) *(uint32_t *)(RAW(sd) + 8) |= start[sd];
+    }
+}
+
+/* A debug savestate's share of this file (mvc2_savestate.c): the fight's frame count and size, per_fighter()'s
+ * values. Settings (sizes, controllers) are not in it: they stay as the menu has them. */
+typedef struct { uint32_t fight_frames; int fight_size[2]; } TeamsMatch;
+uint32_t mvc2_teams_fight_frames(void) { return s_fight_frames; }
+size_t mvc2_teams_state_bytes(void) { return sizeof(TeamsMatch) + sizeof s_pf; }
+void mvc2_teams_state_copy(uint8_t *d)
+{
+    TeamsMatch t;
+    t.fight_frames = s_fight_frames; t.fight_size[0] = s_fight_size[0]; t.fight_size[1] = s_fight_size[1];
+    memcpy(d, &t, sizeof t);
+    memcpy(d + sizeof t, &s_pf, sizeof s_pf);
+}
+void mvc2_teams_state_paste(const uint8_t *s)
+{
+    TeamsMatch t;
+    memcpy(&t, s, sizeof t);
+    s_fight_frames = t.fight_frames; s_fight_size[0] = t.fight_size[0]; s_fight_size[1] = t.fight_size[1];
+    memcpy(&s_pf, s + sizeof t, sizeof s_pf);
 }
 
 /* The game's pad poll, after the raw entries are filled (mvc2_net_pad_hook), every frame. */
+int mvc2_sim_on(void);   /* mvc2_sim.c */
+
 void mvc2_teams_pad_hook(void)
 {
+    extern void mvc2_lab_frame(void);
     env_once();
+    mvc2_teams_extra_read();   /* players 5 and 6, before the lab's presses */
+    mvc2_lab_frame();
+    {   /* debug savestates and session recordings (mvc2_savestate.c), offline: the pads as the game got them, with
+         * the lab's presses */
+        extern int mvc2_net_offline(void);
+        extern void mvc2_savestate_pad(void);
+        if (mvc2_net_offline()) { extern void mvc2_lab_pads(void); mvc2_savestate_pad(); mvc2_lab_pads(); }
+        else memset(s_xpad, 0, sizeof s_xpad);   /* netplay: four players */
+        extra_records();
+    }
     if (s_debug) {   /* what each controller sends the game, when it changes */
-        static uint32_t last[4];
+        static uint32_t last[NPL];
         int i;
-        for (i = 0; i < 4; i++) {
-            uint32_t v = RAW(i)[0] == 1 ? *(uint32_t *)(RAW(i) + 8) : 0xFFFFFFFFu;
+        for (i = 0; i < NPL; i++) {
+            uint32_t v = PAD(i)[0] == 1 ? *(uint32_t *)(PAD(i) + 8) : 0xFFFFFFFFu;
             if (v != last[i]) {
                 if (v == 0xFFFFFFFFu) fprintf(stderr, "[TEAMS] controller %d: not connected\n", i + 1);
                 else fprintf(stderr, "[TEAMS] controller %d: input %04X\n", i + 1, v);
@@ -458,11 +645,24 @@ void mvc2_teams_pad_hook(void)
         char line[300]; int o = 0, sd, m;
         for (sd = 0; sd < 2; sd++) for (m = 0; m < 3; m++) {
             const uint8_t *p = FPTR(MVC2_FIGHTER_SLOT(sd, m));
-            o += snprintf(line + o, sizeof line - o, " T%dM%d:%s%s#%u", sd + 1, m + 1, *(const int32_t *)(p + MVC2_F_HEALTH) > 0 ? "up" : "KO",
+            o += snprintf(line + o, sizeof line - o, " T%dM%d:c%u:%s%s#%u", sd + 1, m + 1, p[1], *(const int32_t *)(p + MVC2_F_HEALTH) > 0 ? "up" : "KO",
                           p[MVC2_F_POINT] ? "*" : "", p[MVC2_F_ORDER]);
         }
         fprintf(stderr, "[TEAMS] f%u%s\n", s_fight_frames, line);
     }
-    if (s_per_fighter) per_fighter();
-    else s_select_pad[0] = s_select_pad[1] = -1;
+    { extern void mvc2_sim_frame(int); mvc2_sim_frame(s_fight_frames); }
+    if (s_per_fighter && !(s_fight_frames && mvc2_sim_on())) per_fighter();   /* simultaneous: mvc2_sim.c routes */
+    else {
+        s_select_pad[0] = s_select_pad[1] = -1;
+        if (s_per_fighter && s_fight_frames) sim_start();
+    }
+}
+
+/* Simultaneous fighters (mvc2_sim.c): the controller that plays team sd's member m, -1 for none, or -2 for its
+ * side's own. Played 1 per fighter, its player's controller when connected; 1 per team, the point has the side's and
+ * the partners none. */
+int mvc2_teams_sim_pad(int sd, int m)
+{
+    if (!s_per_fighter) return FPTR(MVC2_FIGHTER_SLOT(sd, m))[MVC2_F_ORDER] == 0 ? -2 : -1;
+    return pad_on(player_of(sd, m)) ? player_of(sd, m) : -1;
 }

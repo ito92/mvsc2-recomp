@@ -148,6 +148,70 @@ Edit-Sub 'sub_001E06B0' 'mvc2_unlocks_before_save' {
   return (Sub1 $c '(loc_001E0CA2: ;\r?\n)' ('$1    { extern void mvc2_unlocks_before_save(void); mvc2_unlocks_before_save(); }' + "`n") 'unlocks save')
 }
 
+# Simultaneous fighters (src/mvc2_sim.c): the set-state call sub_0005A4A0(fighter, state) asks mvc2_sim_state first,
+# which may change the state (its argument slot) or drop the request.
+Edit-Sub 'sub_0005A4A0' 'mvc2_sim_state' {
+  param($c)
+  return (Sub1 $c '(loc_0005A4A0: ;\r?\n)' ('$1    { extern int mvc2_sim_state(uint32_t, uint32_t, uint32_t); int _s = mvc2_sim_state(MEM32(esp), MEM32(esp + 4), MEM8(esp + 8)); if (_s < 0) { esp += 4; return; } MEM8(esp + 8) = (uint8_t)_s; } /* mvc2: simultaneous fighters */' + "`n") 'sim state')
+}
+
+# The team manager sub_0016CA20 sends a partner that is on screen and idle (not hit, not entering, leaving or doing its
+# assist) out with state 28; in simultaneous mode mvc2_sim_keep says to leave it where it is.
+Edit-Sub 'sub_0016CA20' 'mvc2_sim_keep' {
+  param($c)
+  $c = Sub1 $c '(loc_0016CADB: ;\r?\n)' ('$1    { extern int mvc2_sim_keep(uint32_t); if (mvc2_sim_keep(esi)) goto loc_0016CB44; } /* mvc2: simultaneous fighters stay */' + "`n") 'sim keep 1'
+  return (Sub1 $c '(loc_0016CB4E: ;\r?\n)' ('$1    { extern int mvc2_sim_keep(uint32_t); if (mvc2_sim_keep(ebp)) goto loc_0016CBB3; } /* mvc2: simultaneous fighters stay */' + "`n") 'sim keep 2')
+}
+
+# sub_0009E530 runs the super-flash freeze timer of the two points only; in simultaneous mode mvc2_sim_superfreeze
+# (src/recomp_manual.c) runs it for the partners too, or a partner's super would freeze its opponents for good.
+Edit-Sub 'sub_0009E530' 'mvc2_sim_superfreeze' {
+  param($c)
+  return (Sub1 $c '(loc_0009E5BB: ;\r?\n)' ('$1    { extern void mvc2_sim_superfreeze(void); mvc2_sim_superfreeze(); } /* mvc2: simultaneous fighters */' + "`n") 'sim superfreeze')
+}
+
+# The camera follows the two fighters sub_00013E20 takes from the team order (the points); in simultaneous mode
+# mvc2_sim_camera makes them the leftmost and rightmost fighter on screen, so partners scroll the screen too.
+# sub_00059EA0 says whether a hit becomes a hit-grab (Captain America's Final Justice and the like). One condition
+# is the victim's rotation place (+0x425) being 0, the point: with whole teams on screen a partner is grabbed too.
+# sub_00045420 is the game's CPU opponent, run for every CPU fighter (+0x541), but it thinks only for the point
+# (+0x425 0): mvc2_sim_place makes a CPU partner on screen think too (with mvc2_sim_controls letting its input through).
+Edit-Sub 'sub_00045420' 'sim cpu partners' {
+  param($c)
+  return (Sub1 $c '    _fa = \(uint32_t\)\(MEM8\(esi \+ 0x425\)\) & 0xFFu;' '    { extern int mvc2_sim_place(uint32_t); _fa = (uint32_t)mvc2_sim_place(esi) & 0xFFu; } /* mvc2: simultaneous fighters */' 'sim cpu')
+}
+
+Edit-Sub 'sub_00059EA0' 'sim grab partners' {
+  param($c)
+  return (Sub1 $c '    SET_LO8\(edx, MEM8\(eax \+ 0x425\)\);' '    { extern int mvc2_sim_on(void); SET_LO8(edx, mvc2_sim_on() ? 0 : MEM8(eax + 0x425)); } /* mvc2: simultaneous fighters */' 'sim grab')
+}
+
+Edit-Sub 'sub_00013E20' 'mvc2_sim_camera' {
+  param($c)
+  return (Sub1 $c '(    MEM32\(0x334F7C\) = ecx;\r?\n)' ('$1    { extern void mvc2_sim_camera(void); mvc2_sim_camera(); } /* mvc2: simultaneous fighters */' + "`n") 'sim camera')
+}
+
+# Every frame sub_0016BF60 rebuilds the team order and points every fighter's opponent (+0x220) at the other team's
+# point; in simultaneous mode mvc2_sim_retarget puts back each fighter's nearest opponent, so the whole frame uses it.
+Edit-Sub 'sub_0016BF60' 'mvc2_sim_retarget' {
+  param($c)
+  return (Sub1 $c '(    MEM32\(0x5FAAA0\) = eax;\r?\n)' ('$1    { extern void mvc2_sim_retarget(void); mvc2_sim_retarget(); } /* mvc2: simultaneous fighters */' + "`n") 'sim retarget')
+}
+
+# A fighter's update sub_000566B0 builds its input history only for the point; mvc2_sim_controls lets a played partner
+# through.
+Edit-Sub 'sub_000566B0' 'mvc2_sim_controls' {
+  param($c)
+  return (Sub1 $c '(loc_00056708: ;\r?\n)' ('$1    { extern int mvc2_sim_controls(uint32_t); if (mvc2_sim_controls(esi)) goto loc_00056710; } /* mvc2: simultaneous fighters */' + "`n") 'sim controls')
+}
+
+# sub_0005C2F0 runs the character's command routine (special moves, vtable +0x43C entry 1) only for the point; a played
+# partner runs it too.
+Edit-Sub 'sub_0005C2F0' 'mvc2_sim_controls' {
+  param($c)
+  return (Sub1 $c '(loc_0005C304: ;\r?\n)' ('$1    { extern int mvc2_sim_controls(uint32_t); if (mvc2_sim_controls(eax)) goto loc_0005C30E; } /* mvc2: simultaneous fighters */' + "`n") 'sim specials')
+}
+
 # Netplay (src/mvc2_netplay.c, docs/ROLLBACK_NETPLAY.md). The main loop's frame call goes through mvc2_net_run_frame, which
 # may run several frames (a rollback); the pad poll hands the raw pad entries to mvc2_net_pad_hook as soon as XInput has
 # filled them; D3D's BlockUntilVerticalBlank returns at once while frames are re-simulated. With netplay off these are a

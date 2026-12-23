@@ -1,0 +1,163 @@
+--- a/src/kernel/kernel_hal.c
++++ b/src/kernel/kernel_hal.c
+@@ -351,11 +351,11 @@
+ static XBOX_THREAD_LOCAL int t_guest_thread;
+ static XBOX_THREAD_LOCAL int t_in_dpc;
+ static uint64_t s_irq_wait_ns;
+-/* A line that has waited this long for a safe point is delivered beside the
+- * holder anyway, forced or not (RECOMP_IRQ_SAFE_LAST_MS, 0: never): a guest
+- * loop at raised IRQL that polls for what an interrupt sets would otherwise
+- * wait forever, where the console's interrupt preempts it (patch 0040). */
+-static uint64_t s_irq_last_ns;
++/* A line that has waited this long for a safe point is delivered beside the
++ * holder anyway, forced or not (RECOMP_IRQ_SAFE_LAST_MS, 0: never): a guest
++ * loop at raised IRQL that polls for what an interrupt sets would otherwise
++ * wait forever, where the console's interrupt preempts it (patch 0040). */
++static uint64_t s_irq_last_ns;
+ static const char *const s_irq_names[XBOX_IRQ_LINES] = { "vblank", "apu", "ohci" };
+ 
+ static struct {
+@@ -389,10 +389,10 @@
+     s_irq_force = (v && *v && *v != '0');
+     v = getenv("RECOMP_IRQ_SAFE_MS");
+     s_irq_wait_ns = (uint64_t)((v && *v) ? strtoul(v, NULL, 0) : 250u)
+-                    * 1000000ull;
+-    v = getenv("RECOMP_IRQ_SAFE_LAST_MS");
+-    s_irq_last_ns = (uint64_t)((v && *v) ? strtoul(v, NULL, 0) : 2000u)
+                     * 1000000ull;
++    v = getenv("RECOMP_IRQ_SAFE_LAST_MS");
++    s_irq_last_ns = (uint64_t)((v && *v) ? strtoul(v, NULL, 0) : 2000u)
++                    * 1000000ull;
+     v = getenv("RECOMP_DPC_ON_RAISE");
+     s_dpc_on = s_gate_on && ((v && *v) ? atoi(v) != 0 : 1);
+     if (s_gate_on) {
+@@ -764,18 +764,18 @@
+     if (s_irq_force && (was & bit) && now - s_irq_post_ns[line] >= s_irq_wait_ns
+         && (InterlockedAnd(&s_irq_pending, ~bit) & bit)) {
+         InterlockedIncrement(&s_irq.forced[line]);
+-        return XBOX_IRQ_UNGATED;
+-    }
+-    if (s_irq_last_ns && (was & bit) && (int64_t)(now - s_irq_post_ns[line]) >= (int64_t)s_irq_last_ns
+-        && (InterlockedAnd(&s_irq_pending, ~bit) & bit)) {
+-        static volatile LONG s_last_logs;
+-        InterlockedIncrement(&s_irq.forced[line]);
+-        if (InterlockedIncrement(&s_last_logs) <= 20) {
+-            fprintf(stderr, "  [IRQ] %s waited %.0f ms for a safe point: run beside the "
+-                    "gate holder (RECOMP_IRQ_SAFE_LAST_MS)\n", s_irq_names[line],
+-                    (double)(now - s_irq_post_ns[line]) / 1e6);
+-            fflush(stderr);
+-        }
++        return XBOX_IRQ_UNGATED;
++    }
++    if (s_irq_last_ns && (was & bit) && (int64_t)(now - s_irq_post_ns[line]) >= (int64_t)s_irq_last_ns
++        && (InterlockedAnd(&s_irq_pending, ~bit) & bit)) {
++        static volatile LONG s_last_logs;
++        InterlockedIncrement(&s_irq.forced[line]);
++        if (InterlockedIncrement(&s_last_logs) <= 20) {
++            fprintf(stderr, "  [IRQ] %s waited %.0f ms for a safe point: run beside the "
++                    "gate holder (RECOMP_IRQ_SAFE_LAST_MS)\n", s_irq_names[line],
++                    (double)(now - s_irq_post_ns[line]) / 1e6);
++            fflush(stderr);
++        }
+         return XBOX_IRQ_UNGATED;
+     }
+     return XBOX_IRQ_POSTED;
+@@ -1120,11 +1120,28 @@
+  * ============================================================================ */
+ 
+ volatile ULONG xbox_KeTickCount = 0;
++
++/* The title's millisecond clock: from 0 when the title starts, as a console's from power-on, not the host's uptime.
++ * A host up for 24.8 days or more (2^31 ms; 74.5 days and more on macOS, whose 64-bit uptime the 32-bit count wraps)
++ * gave the title a tick count past 2^31, which no console reaches in practice and which the game's libraries were
++ * never run with: on a Mac up 75 days MvC2 hung on its way into the character select in 4 runs of 6 (December 2026).
++ * The base is taken at the first call (the kernel data's set-up, before any title thread runs). */
++static ULONGLONG s_tick_base;
++static volatile LONG s_tick_based;
++ULONGLONG xbox_GuestTickCount64(void)
++{
++    if (!s_tick_based) {
++        s_tick_base = GetTickCount64() - 1u;
++        InterlockedExchange(&s_tick_based, 1);
++    }
++    return GetTickCount64() - s_tick_base;
++}
++ULONG xbox_GuestTickCount(void) { return (ULONG)xbox_GuestTickCount64(); }
+ 
+ /* Call this periodically or on-demand to update KeTickCount */
+ static void xbox_update_tick_count(void)
+ {
+-    xbox_KeTickCount = GetTickCount();
++    xbox_KeTickCount = xbox_GuestTickCount();
+ }
+ 
+ /* ============================================================================
+@@ -1825,11 +1842,12 @@
+ ULONGLONG __stdcall xbox_KeQueryInterruptTime(void)
+ {
+     /*
+-     * Time since boot in NT 100ns units. GetTickCount64 is milliseconds, so
+-     * scale by 10,000. Resolution is coarser than the real kernel's, but it is
++     * Time since boot in NT 100ns units: the title's boot, as KeTickCount
++     * (xbox_GuestTickCount64), not the host's. Milliseconds, so scale by
++     * 10,000. Resolution is coarser than the real kernel's, but it is
+      * monotonic, which is the property callers actually depend on.
+      */
+-    return (ULONGLONG)GetTickCount64() * 10000ULL;
++    return xbox_GuestTickCount64() * 10000ULL;
+ }
+ 
+ /* ============================================================================
+--- a/src/kernel/kernel.h
++++ b/src/kernel/kernel.h
+@@ -996,6 +996,9 @@
+ 
+ /* KeTickCount - exported as a data pointer, not a function */
+ extern volatile ULONG xbox_KeTickCount;
++/* What KeTickCount holds: milliseconds since the title started (kernel_hal.c). */
++ULONG xbox_GuestTickCount(void);
++ULONGLONG xbox_GuestTickCount64(void);
+ 
+ /* ============================================================================
+  * Xbox Identity & Stubs (kernel_xbox.c)
+--- a/src/kernel/kernel_bridge.c
++++ b/src/kernel/kernel_bridge.c
+@@ -221,9 +221,9 @@
+     BRIDGE_MEM16(XBOX_KERNEL_DATA_BASE + KDATA_KRNL_VERSION + 4) = 5849;
+     BRIDGE_MEM16(XBOX_KERNEL_DATA_BASE + KDATA_KRNL_VERSION + 6) = 0;
+ 
+-    /* KeTickCount (ordinal 156) - initialized to current tick count.
+-     * A background thread in main.c updates this every ~1ms. */
+-    BRIDGE_MEM32(XBOX_KERNEL_DATA_BASE + KDATA_TICK_COUNT) = GetTickCount();
++    /* KeTickCount (ordinal 156) - milliseconds since the title started
++     * (xbox_GuestTickCount). The NV2A thread advances it every ~1ms. */
++    BRIDGE_MEM32(XBOX_KERNEL_DATA_BASE + KDATA_TICK_COUNT) = xbox_GuestTickCount();
+ 
+     /* LaunchDataPage (ordinal 164).
+      *
+@@ -7988,8 +7988,8 @@
+ /* --- KeInterruptTime (ordinal 120, 0 args) --- */
+ static void bridge_KeInterruptTime(void)
+ {
+-    /* Refresh the 100ns-since-boot counter before handing out the pointer. */
+-    ULONGLONG t = (ULONGLONG)GetTickCount64() * 10000ull;
++    /* Refresh the 100ns-since-boot counter (the title's boot, xbox_GuestTickCount64) before handing out the pointer. */
++    ULONGLONG t = xbox_GuestTickCount64() * 10000ull;
+     BRIDGE_MEM32(XBOX_KERNEL_DATA_BASE + KDATA_INTERRUPT_TIME + 0) = (uint32_t)t;
+     BRIDGE_MEM32(XBOX_KERNEL_DATA_BASE + KDATA_INTERRUPT_TIME + 4) = (uint32_t)(t >> 32);
+     g_eax = XBOX_KERNEL_DATA_BASE + KDATA_INTERRUPT_TIME;
+--- a/src/kernel/xbox_memory_layout.c
++++ b/src/kernel/xbox_memory_layout.c
+@@ -1747,9 +1747,10 @@
+          * waits on a tick deadline that never arrives and spins forever bringing
+          * up XNet. A live clock is also just the truth -- KeTickCount ticks on
+          * hardware whether or not anyone is asleep. GetTickCount() shares the
+-         * millisecond unit, so the rate matches. */
++         * millisecond unit, so the rate matches; counted from the title's start
++         * (xbox_GuestTickCount). */
+         *(volatile uint32_t *)((uintptr_t)(XBOX_KERNEL_DATA_BASE + KDATA_TICK_COUNT)
+-                               + g_memory_offset) = GetTickCount();
++                               + g_memory_offset) = xbox_GuestTickCount();
+ 
+         /* The old unconditional Sleep(0) made this a 100% busy loop (~85% of
+          * a core). With the guest pinned to ONE host core (RECOMP_GUEST_CPUS=one)

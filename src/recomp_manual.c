@@ -592,6 +592,53 @@ static void ring_error_trap(void)
     for (;;) Sleep(1000);                                    /* the original: jmp $ */
 }
 
+/* Simultaneous fighters (mvc2_sim.c): each fighter's update, sub_000566B0(fighter), reads the input of the controller
+ * that plays it, not its side's. */
+extern void sub_000566B0(void);
+extern int mvc2_sim_input_begin(uint32_t fighter);
+extern void mvc2_sim_input_end(void);
+/* Simultaneous fighters: a super's flash freezes the fighters aiming at its user (sub_00056BA0 skips a fighter whose
+ * opponent has +0x25C set) until sub_00058040 counts its timer (+0x25D) down and clears it. sub_0009E530 does that
+ * every frame for the two points only, so a partner's super froze its opponents for good. Called at its end
+ * (scripts/patch_gen.ps1): the same for every other fighter whose own side's bit is set. */
+extern void sub_00058040(void), sub_00057FD0(void);
+static void call_fighter(void (*fn)(void), uint32_t f)
+{
+    g_esp -= 4; KM32(g_esp) = f;
+    g_esp -= 4; KM32(g_esp) = 0;   /* the return address: the callee's ret pops it */
+    fn();
+    g_esp += 4;
+}
+void mvc2_sim_superfreeze(void)
+{
+    extern int mvc2_sim_on(void);
+    uint32_t p0 = KM32(0x5F8ED8u), p1 = KM32(0x5F8EE4u), f;
+    int i;
+    if (!mvc2_sim_on()) return;
+    for (i = 0; i < 6; i++) {
+        uint8_t v, bit;
+        f = 0x5FA2C0u + 0x5C0u * (uint32_t)i;
+        if (f == p0 || f == p1) continue;
+        bit = (uint8_t)(1u << (*(volatile uint8_t *)((uintptr_t)(f + 2) + g_xbox_mem_offset) & 7));
+        v = *(volatile uint8_t *)((uintptr_t)(f + 0x25C) + g_xbox_mem_offset);
+        if (!(v & bit)) continue;
+        call_fighter(sub_00058040, f);
+        if (*(volatile uint8_t *)((uintptr_t)(f + 0x25C) + g_xbox_mem_offset) != v) call_fighter(sub_00057FD0, f);
+    }
+}
+
+extern void mvc2_sim_update_pre(uint32_t fighter), mvc2_sim_update_post(uint32_t fighter);
+static void sim_fighter_update(void)
+{
+    uint32_t f = KM32(g_esp + 4);
+    int swapped;
+    mvc2_sim_update_pre(f);
+    swapped = mvc2_sim_input_begin(f);
+    sub_000566B0();
+    if (swapped) mvc2_sim_input_end();
+    mvc2_sim_update_post(f);
+}
+
 recomp_func_t recomp_lookup_manual(uint32_t xbox_va)
 {
     /*
@@ -608,6 +655,7 @@ recomp_func_t recomp_lookup_manual(uint32_t xbox_va)
     if (xbox_va == 0x001FFFF0u && !getenv("RECOMP_IDLE_SPIN")) return idle_thread_nospin;
     if (xbox_va == 0x00207770u) return music_setvol;
     if (xbox_va == 0x00200F20u) return ring_error_trap;
+    if (xbox_va == 0x000566B0u) return sim_fighter_update;
     { static int no_jt = -1; if (no_jt < 0) no_jt = getenv("RECOMP_NO_JT") != NULL; if (no_jt) return (recomp_func_t)0; }
     switch (xbox_va) {
     case 0x000281A0u: return jt_000281A0;

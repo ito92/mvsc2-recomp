@@ -1,0 +1,273 @@
+--- a/src/input/xinput_device.c
++++ b/src/input/xinput_device.c
+@@ -581,10 +581,17 @@
+ 
+ #include <SDL.h>
+ 
+-static SDL_GameController *g_pads[XBOX_MAX_CONTROLLERS];
+-static BOOL  g_controller_connected[XBOX_MAX_CONTROLLERS];
+-static DWORD g_packet[XBOX_MAX_CONTROLLERS];
++/* Player ports: the Xbox's four, which the title reads, and past them more a title can read for itself with
++ * xbox_InputGetState (mvsc2's 3v3 has six players). As many controllers are opened. */
++#ifndef XBOX_INPUT_PORTS
++#define XBOX_INPUT_PORTS 6
++#endif
++int xbox_InputPortCount(void) { return XBOX_INPUT_PORTS; }
+ 
++static SDL_GameController *g_pads[XBOX_INPUT_PORTS];
++static BOOL  g_controller_connected[XBOX_INPUT_PORTS];
++static DWORD g_packet[XBOX_INPUT_PORTS];
++
+ /* Set while the framebuffer window's main thread pumps SDL events
+  * (src/video/fb_present_sdl.c). The pump already updates the controllers,
+  * and SDL_GameControllerUpdate pumps events itself, which on macOS must only
+@@ -599,7 +606,7 @@
+ /* Whether any controller is open: SDL must stay up for it at shutdown. */
+ int xbox_InputAnyOpen(void)
+ {
+-    for (int i = 0; i < XBOX_MAX_CONTROLLERS; i++)
++    for (int i = 0; i < XBOX_INPUT_PORTS; i++)
+         if (g_pads[i])
+             return 1;
+     return 0;
+@@ -626,13 +633,13 @@
+ #define XBOX_INPUT_NONE     0
+ #define XBOX_INPUT_KEYBOARD 1
+ #define XBOX_INPUT_PAD0     2
+-volatile int xbox_input_assign[XBOX_MAX_CONTROLLERS] = { XBOX_INPUT_AUTO, XBOX_INPUT_AUTO, XBOX_INPUT_AUTO, XBOX_INPUT_AUTO };
++volatile int xbox_input_assign[XBOX_INPUT_PORTS] = { XBOX_INPUT_AUTO, XBOX_INPUT_AUTO, XBOX_INPUT_AUTO, XBOX_INPUT_AUTO, XBOX_INPUT_AUTO, XBOX_INPUT_AUTO };
+ 
+ /* Button bindings follow the controller's SDL instance during a session and its GUID/serial across launches.
+  * The saved slot breaks ties between identical controllers that do not expose a serial number. */
+-static char g_binding[XBOX_MAX_CONTROLLERS][112];
+-static SDL_JoystickID g_bound_instance[XBOX_MAX_CONTROLLERS] = { -1, -1, -1, -1 };
+-static int g_bound_slot[XBOX_MAX_CONTROLLERS] = { -1, -1, -1, -1 };
++static char g_binding[XBOX_INPUT_PORTS][112];
++static SDL_JoystickID g_bound_instance[XBOX_INPUT_PORTS] = { -1, -1, -1, -1, -1, -1 };
++static int g_bound_slot[XBOX_INPUT_PORTS] = { -1, -1, -1, -1, -1, -1 };
+ 
+ static SDL_JoystickID pad_instance(SDL_GameController *pad)
+ {
+@@ -652,7 +659,7 @@
+ 
+ void xbox_InputSetBinding(int port, const char *identity)
+ {
+-    if (port < 0 || port >= XBOX_MAX_CONTROLLERS) return;
++    if (port < 0 || port >= XBOX_INPUT_PORTS) return;
+     pthread_mutex_lock(&g_pad_lock);
+     snprintf(g_binding[port], sizeof g_binding[port], "%s", identity);
+     g_bound_instance[port] = -1;
+@@ -664,7 +671,7 @@
+ {
+     if (!n) return;
+     out[0] = 0;
+-    if (port < 0 || port >= XBOX_MAX_CONTROLLERS) return;
++    if (port < 0 || port >= XBOX_INPUT_PORTS) return;
+     pthread_mutex_lock(&g_pad_lock);
+     snprintf(out, n, "%s", g_binding[port]);
+     pthread_mutex_unlock(&g_pad_lock);
+@@ -673,12 +680,12 @@
+ int xbox_InputBindPad(int port, SDL_JoystickID id)
+ {
+     int i, slot;
+-    if (port < 0 || port >= XBOX_MAX_CONTROLLERS || id < 0) return -1;
++    if (port < 0 || port >= XBOX_INPUT_PORTS || id < 0) return -1;
+     pthread_mutex_lock(&g_pad_lock);
+-    for (slot = 0; slot < XBOX_MAX_CONTROLLERS; ++slot)
++    for (slot = 0; slot < XBOX_INPUT_PORTS; ++slot)
+         if (pad_instance(g_pads[slot]) == id) break;
+-    if (slot == XBOX_MAX_CONTROLLERS) { pthread_mutex_unlock(&g_pad_lock); return -1; }
+-    for (i = 0; i < XBOX_MAX_CONTROLLERS; ++i) {
++    if (slot == XBOX_INPUT_PORTS) { pthread_mutex_unlock(&g_pad_lock); return -1; }
++    for (i = 0; i < XBOX_INPUT_PORTS; ++i) {
+         if (i != port && xbox_input_assign[i] == XBOX_INPUT_PAD0 + slot) {
+             xbox_input_assign[i] = XBOX_INPUT_NONE;
+             g_binding[i][0] = 0;
+@@ -696,15 +703,15 @@
+ 
+ static void restore_bindings(void)
+ {
+-    int taken[XBOX_MAX_CONTROLLERS] = {0};
+-    char identity[XBOX_MAX_CONTROLLERS][sizeof g_binding[0]];
++    int taken[XBOX_INPUT_PORTS] = {0};
++    char identity[XBOX_INPUT_PORTS][sizeof g_binding[0]];
+     int i, j;
+-    for (j = 0; j < XBOX_MAX_CONTROLLERS; ++j) pad_identity(g_pads[j], identity[j], sizeof identity[j]);
++    for (j = 0; j < XBOX_INPUT_PORTS; ++j) pad_identity(g_pads[j], identity[j], sizeof identity[j]);
+     /* Resolve live instances first, so two identical gamepads never swap assignments on a rescan. */
+-    for (i = 0; i < XBOX_MAX_CONTROLLERS; ++i) {
++    for (i = 0; i < XBOX_INPUT_PORTS; ++i) {
+         if (!g_binding[i][0]) continue;
+         xbox_input_assign[i] = XBOX_INPUT_NONE;
+-        for (j = 0; j < XBOX_MAX_CONTROLLERS; ++j) {
++        for (j = 0; j < XBOX_INPUT_PORTS; ++j) {
+             if (!taken[j] && g_pads[j] && pad_instance(g_pads[j]) == g_bound_instance[i]) {
+                 xbox_input_assign[i] = XBOX_INPUT_PAD0 + j;
+                 g_bound_slot[i] = j;
+@@ -713,14 +720,14 @@
+             }
+         }
+     }
+-    for (i = 0; i < XBOX_MAX_CONTROLLERS; ++i) {
++    for (i = 0; i < XBOX_INPUT_PORTS; ++i) {
+         if (!g_binding[i][0] || xbox_input_assign[i] != XBOX_INPUT_NONE) continue;
+         j = g_bound_slot[i];
+-        if (j < 0 || j >= XBOX_MAX_CONTROLLERS || taken[j] || strcmp(identity[j], g_binding[i])) {
+-            for (j = 0; j < XBOX_MAX_CONTROLLERS; ++j)
++        if (j < 0 || j >= XBOX_INPUT_PORTS || taken[j] || strcmp(identity[j], g_binding[i])) {
++            for (j = 0; j < XBOX_INPUT_PORTS; ++j)
+                 if (!taken[j] && !strcmp(identity[j], g_binding[i])) break;
+         }
+-        if (j < XBOX_MAX_CONTROLLERS) {
++        if (j < XBOX_INPUT_PORTS) {
+             xbox_input_assign[i] = XBOX_INPUT_PAD0 + j;
+             g_bound_instance[i] = pad_instance(g_pads[j]);
+             g_bound_slot[i] = j;
+@@ -728,9 +735,9 @@
+         }
+     }
+     /* Explicit bindings take precedence over an old manual assignment to the same numbered slot. */
+-    for (i = 0; i < XBOX_MAX_CONTROLLERS; ++i) {
++    for (i = 0; i < XBOX_INPUT_PORTS; ++i) {
+         j = xbox_input_assign[i] - XBOX_INPUT_PAD0;
+-        if (!g_binding[i][0] && j >= 0 && j < XBOX_MAX_CONTROLLERS && taken[j])
++        if (!g_binding[i][0] && j >= 0 && j < XBOX_INPUT_PORTS && taken[j])
+             xbox_input_assign[i] = XBOX_INPUT_NONE;
+     }
+ }
+@@ -739,7 +746,7 @@
+ static int assigned_elsewhere(DWORD dwPort, int what)
+ {
+     DWORD i;
+-    for (i = 0; i < XBOX_MAX_CONTROLLERS; i++)
++    for (i = 0; i < XBOX_INPUT_PORTS; i++)
+         if (i != dwPort && xbox_input_assign[i] == what) return 1;
+     return 0;
+ }
+@@ -755,7 +762,7 @@
+         return assigned_elsewhere(dwPort, XBOX_INPUT_PAD0 + (int)dwPort) ? -1 : (int)dwPort;
+     }
+     if (a == XBOX_INPUT_KEYBOARD) { *kb = 1; return -1; }
+-    if (a >= XBOX_INPUT_PAD0 && a < XBOX_INPUT_PAD0 + XBOX_MAX_CONTROLLERS) return a - XBOX_INPUT_PAD0;
++    if (a >= XBOX_INPUT_PAD0 && a < XBOX_INPUT_PAD0 + XBOX_INPUT_PORTS) return a - XBOX_INPUT_PAD0;
+     return -1;
+ }
+ 
+@@ -765,7 +772,7 @@
+ {
+     int n = 0, rank = 0;
+     DWORD i;
+-    for (i = 0; i < XBOX_MAX_CONTROLLERS; i++)
++    for (i = 0; i < XBOX_INPUT_PORTS; i++)
+         if (xbox_input_assign[i] == XBOX_INPUT_KEYBOARD) { if (i < dwPort) rank++; n++; }
+     if (n < 2)
+         return xbox_InputKeyboardPoll(pState);
+@@ -790,22 +797,22 @@
+ 
+ /* Close pads that went away, move the rest down to the lowest ports (pull out
+  * pad 1 of two and the other becomes player 1), and open every new one into
+- * the ports left, up to XBOX_MAX_CONTROLLERS. */
++ * the ports left, up to XBOX_INPUT_PORTS. */
+ static void rescan_locked(void)
+ {
+     int i, j, k = 0;
+-    for (i = 0; i < XBOX_MAX_CONTROLLERS; i++)
++    for (i = 0; i < XBOX_INPUT_PORTS; i++)
+         if (g_pads[i] && !SDL_GameControllerGetAttached(g_pads[i])) {
+             fprintf(stderr, "  [PAD] controller on port %d disconnected\n", i + 1);
+             SDL_GameControllerClose(g_pads[i]);
+             g_pads[i] = NULL;
+         }
+-    for (i = 0; i < XBOX_MAX_CONTROLLERS; i++)
++    for (i = 0; i < XBOX_INPUT_PORTS; i++)
+         if (g_pads[i]) {
+             if (i != k) { g_pads[k] = g_pads[i]; g_pads[i] = NULL; }
+             k++;
+         }
+-    for (j = 0; j < SDL_NumJoysticks() && k < XBOX_MAX_CONTROLLERS; j++) {
++    for (j = 0; j < SDL_NumJoysticks() && k < XBOX_INPUT_PORTS; j++) {
+         SDL_JoystickID id = SDL_JoystickGetDeviceInstanceID(j);
+         int open = 0;
+ #ifdef __ANDROID__
+@@ -828,7 +835,7 @@
+             k++;
+         }
+     }
+-    for (i = 0; i < XBOX_MAX_CONTROLLERS; i++)
++    for (i = 0; i < XBOX_INPUT_PORTS; i++)
+         g_controller_connected[i] = g_pads[i] != NULL;
+     restore_bindings();
+ }
+@@ -853,7 +860,7 @@
+ {
+     int i, n = 0;
+     pthread_mutex_lock(&g_pad_lock);
+-    for (i = 0; i < XBOX_MAX_CONTROLLERS; i++) n += g_pads[i] != NULL;
++    for (i = 0; i < XBOX_INPUT_PORTS; i++) n += g_pads[i] != NULL;
+     pthread_mutex_unlock(&g_pad_lock);
+     return n;
+ }
+@@ -864,7 +871,7 @@
+     if (!n) return;
+     out[0] = 0;
+     pthread_mutex_lock(&g_pad_lock);
+-    if (port >= 0 && port < XBOX_MAX_CONTROLLERS && g_pads[port])
++    if (port >= 0 && port < XBOX_INPUT_PORTS && g_pads[port])
+         name = SDL_GameControllerName(g_pads[port]);
+     if (name) snprintf(out, n, "%s", name);
+     pthread_mutex_unlock(&g_pad_lock);
+@@ -888,7 +895,7 @@
+ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
+ {
+     DWORD rc;
+-    if (dwPort >= XBOX_MAX_CONTROLLERS || !pState)
++    if (dwPort >= XBOX_INPUT_PORTS || !pState)
+         return ERROR_DEVICE_NOT_CONNECTED;
+     pthread_mutex_lock(&g_pad_lock);
+     rc = get_state_locked(dwPort, pState);
+@@ -897,8 +904,8 @@
+         /* Start held opens a title's menu (xbox_input_start_hold_ms): the
+          * game is not given it while it is down. Let go sooner, it gets a
+          * press of its own then, 100 ms long; held that long, none. */
+-        static DWORD down_at[XBOX_MAX_CONTROLLERS], pulse_at[XBOX_MAX_CONTROLLERS];
+-        static int was_down[XBOX_MAX_CONTROLLERS], pulsing[XBOX_MAX_CONTROLLERS];
++        static DWORD down_at[XBOX_INPUT_PORTS], pulse_at[XBOX_INPUT_PORTS];
++        static int was_down[XBOX_INPUT_PORTS], pulsing[XBOX_INPUT_PORTS];
+         DWORD now = GetTickCount();
+         int down = (pState->Gamepad.wButtons & XBOX_GAMEPAD_START) != 0;
+         pState->Gamepad.wButtons &= (WORD)~XBOX_GAMEPAD_START;
+@@ -1003,7 +1010,7 @@
+ 
+ DWORD xbox_InputSetState(DWORD dwPort, const XBOX_VIBRATION *pVibration)
+ {
+-    if (dwPort >= XBOX_MAX_CONTROLLERS || !pVibration)
++    if (dwPort >= XBOX_INPUT_PORTS || !pVibration)
+         return ERROR_DEVICE_NOT_CONNECTED;
+ 
+     pthread_mutex_lock(&g_pad_lock);
+@@ -1024,7 +1031,7 @@
+ BOOL xbox_InputPadPresent(DWORD dwPort)
+ {
+     int kb, src;
+-    if (dwPort >= XBOX_MAX_CONTROLLERS) return FALSE;
++    if (dwPort >= XBOX_INPUT_PORTS) return FALSE;
+     src = port_source(dwPort, &kb);
+     return (src >= 0 && g_pads[src] != NULL) || (kb && xbox_input_assign[dwPort] == XBOX_INPUT_KEYBOARD);
+ }
+@@ -1033,14 +1040,14 @@
+ 
+ BOOL xbox_InputIsConnected(DWORD dwPort)
+ {
+-    if (dwPort >= XBOX_MAX_CONTROLLERS) return FALSE;
++    if (dwPort >= XBOX_INPUT_PORTS) return FALSE;
+     return g_controller_connected[dwPort];
+ }
+ 
+ DWORD xbox_InputGetCapabilities(DWORD dwPort, DWORD dwFlags, XBOX_INPUT_CAPABILITIES *pCaps)
+ {
+     (void)dwFlags;
+-    if (dwPort >= XBOX_MAX_CONTROLLERS || !pCaps)
++    if (dwPort >= XBOX_INPUT_PORTS || !pCaps)
+         return ERROR_DEVICE_NOT_CONNECTED;
+     if (!xbox_InputPadPresent(dwPort))
+         return ERROR_DEVICE_NOT_CONNECTED;

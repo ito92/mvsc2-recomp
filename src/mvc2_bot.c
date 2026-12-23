@@ -418,6 +418,14 @@ int mvc2_bot_net_input(int side, uint32_t *in) { return pick_step(side, in) || b
 #define F_LOADCHAR   0x548
 static int s_team[2][3] = { { -1, -1, -1 }, { -1, -1, -1 } }, s_team_random, s_team_drawn, s_team_loading;
 static uint32_t s_team_seed = 1, s_team_match;
+
+/* The launcher menu's DEBUG > RANDOM CHARACTERS (offline): every match each member's character is a new draw from the
+ * select grid's 56 (a cell of 0xFF is empty), none twice on a team, held as above, so whatever the cursor is on, the
+ * pick is the drawn one. The draw's seed is the session recording's frame when there is one (a replay draws the
+ * same), else the clock. */
+static int s_team_menu, s_rand[2][3];
+void mvc2_random_teams_set(int on) { if ((on != 0) != s_team_menu) { s_team_menu = on != 0; s_team_drawn = 0; } }
+int  mvc2_random_teams(void) { return s_team_menu; }
 static int team_known(int id) { int n = 0; return id >= 0 && id < 64 && mvc2_moves_of(id, &n) && n > 0; }
 static int grid_cell(int id)                       /* row * 8 + column of a character on the select grid, or -1 */
 {
@@ -463,6 +471,8 @@ void mvc2_bot_team_hook(void)
 {
     int sd, m, want;
     uint32_t mode = game_mode();
+    extern int mvc2_net_session(void);
+    int menu = s_team_menu && !mvc2_net_session();   /* RANDOM CHARACTERS: never in netplay */
     {
         stage_env();
         if (getenv("MVC2_STAGEDBG")) {                    /* TEST: the game's mode and stage when they change */
@@ -499,7 +509,25 @@ void mvc2_bot_team_hook(void)
                 s_team[sd][m] = want;
             }
     }
-    if (!s_team_drawn && (s_team_random || s_team[0][0] >= 0 || s_team[1][0] >= 0))
+    if (menu && !s_team_drawn) {
+        extern int mvc2_session_frame(void);
+        int f = mvc2_session_frame(), k;
+        uint32_t r = (f >= 0 ? (uint32_t)f : (uint32_t)GetTickCount()) * 2654435761u ^ (s_team_match + 1) * 40503u;
+        for (sd = 0; sd < 2; sd++)
+            for (m = 0; m < 3; m++) {
+                int again;
+                do {
+                    r = r * 1103515245u + 12345u;
+                    want = GP(SEL_GRID)[(r >> 16) % 64u];
+                    again = want == 0xFF;
+                    for (k = 0; k < m; k++) if (s_rand[sd][k] == want) again = 1;
+                } while (again);
+                s_rand[sd][m] = want;
+            }
+        fprintf(stderr, "[TEAMS] random characters for match %u: team 1 %02X %02X %02X, team 2 %02X %02X %02X\n", s_team_match + 1,
+                s_rand[0][0], s_rand[0][1], s_rand[0][2], s_rand[1][0], s_rand[1][1], s_rand[1][2]);
+    }
+    if (!s_team_drawn && !menu && (s_team_random || s_team[0][0] >= 0 || s_team[1][0] >= 0))
         fprintf(stderr, "[BOT] teams for match %u: P1 %02X %02X %02X, P2 %02X %02X %02X (FF: the player's own pick)\n", s_team_match + 1,
                 s_team[0][0] & 0xFF, s_team[0][1] & 0xFF, s_team[0][2] & 0xFF, s_team[1][0] & 0xFF, s_team[1][1] & 0xFF, s_team[1][2] & 0xFF);
     s_team_drawn = 1;
@@ -512,11 +540,15 @@ void mvc2_bot_team_hook(void)
         static unsigned calls; calls++;
         if (strcmp(now, last)) { fprintf(stderr, "[BOT] select at call %u: %s\n", calls, now); memcpy(last, now, sizeof last); }
     }
+    extern int mvc2_teams_select_on(void);
+    int select_on = menu && mvc2_teams_select_on();
     for (sd = 0; sd < 2; sd++) {
         for (m = 0; m < 3; m++) {
             uint8_t *f = GP(MVC2_FIGHTER_BASE + MVC2_FIGHTER_STRIDE * (uint32_t)MVC2_FIGHTER_SLOT(sd, m));
             if (GP(SEL_PICKS + (uint32_t)sd)[0] >> m & 1) continue;             /* picked already */
-            if (!f[1] || (want = s_team[sd][m]) < 0 || grid_cell(want) < 0) continue;   /* not on the select screen */
+            want = menu ? s_rand[sd][m] : s_team[sd][m];
+            /* Not on the select screen. (Ryu is character 0: RANDOM CHARACTERS asks the screen itself.) */
+            if ((menu ? !select_on : !f[1]) || want < 0 || grid_cell(want) < 0) continue;
             if (f[1] != (uint8_t)want) { f[1] = (uint8_t)want; f[F_LOADCHAR] = (uint8_t)want; }
         }
     }

@@ -26,6 +26,8 @@
  *   MVC2_NET_DELAY=<frames>   input delay in a match (default 2), MVC2_NET_MAXRB=<frames> rollback window (default 7)
  *   MVC2_NET_MENURB=1         roll back in menus too (default: matches only, the rest in lockstep)
  *   MVC2_NET_TURBO=1          never wait for vblank (tests run as fast as the machine can)
+ *   MVC2_FAST=1               a session replay (MVC2_REPLAY=) fast forwards through its fights (mvc2_fast_now);
+ *                             holding Tab fast forwards offline play anywhere
  *   MVC2_NET_RANGES / MVC2_NET_EXCLUDE   lo-hi,lo-hi (guest VA, hex): override what a state contains
  *   MVC2_NET_DRAWRESIM=1      draw re-simulated frames too (diagnosis)
  *   MVC2_NET_DUMP=<dir>, MVC2_NET_DUMP_EVERY=<n>   write the state every n frames (compare two runs or two PCs)
@@ -142,7 +144,7 @@ static void apply_exclusions(const Range *ex, int nex)
     }
 }
 
-static void state_init(void)
+static void state_ranges(void)
 {
     /* Default: the game's .data section (initialized data and BSS) without
      *  - the system libraries' data (XAPI, C runtime, D3D, DirectSound, USB): the ranges below are referenced only by
@@ -196,6 +198,9 @@ static void state_init(void)
     Range ex[64];
     int nex, i;
     const char *r = getenv("MVC2_NET_RANGES"), *e = getenv("MVC2_NET_EXCLUDE");
+    static int done;
+    if (done) return;
+    done = 1;
     if (r) s_nranges = parse_ranges(r, s_ranges, 64);
     else { memcpy(s_ranges, def, sizeof def); s_nranges = (int)(sizeof def / sizeof def[0]); }
     memcpy(ex, defex, sizeof defex);
@@ -213,6 +218,12 @@ static void state_init(void)
     }
     s_state_size = 0;
     for (i = 0; i < s_nranges; i++) s_state_size += s_ranges[i].hi - s_ranges[i].lo;
+}
+
+static void state_init(void)
+{
+    int i;
+    state_ranges();
     for (i = 0; i < NSLOTS; i++) {
         s_states[i] = (uint8_t *)VirtualAlloc(NULL, s_state_size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
         s_state_frame[i] = 0xFFFFFFFFu;
@@ -360,6 +371,36 @@ static int state_load(uint32_t f)
     return 1;
 }
 
+/* Debug savestates (mvc2_savestate.c), offline: the same memory as a rollback state, packed, and the C runtime's
+ * random seed. Copied and put back at the top of the frame loop, as a rollback does. */
+size_t mvc2_net_state_bytes(void) { state_ranges(); return s_state_size; }
+/* The game's memory, as two PCs compare it (session recordings, mvc2_session.c). */
+uint64_t mvc2_net_live_hash(void) { state_ranges(); return hash_live_np(); }
+
+void mvc2_net_state_copy(uint8_t *d, uint32_t *rng)
+{
+    int i;
+    state_ranges();
+    for (i = 0; i < s_nranges; i++) {
+        size_t n = s_ranges[i].hi - s_ranges[i].lo;
+        memcpy(d, GP(s_ranges[i].lo), n);
+        d += n;
+    }
+    *rng = rng_get();
+}
+
+void mvc2_net_state_paste(const uint8_t *s, uint32_t rng)
+{
+    int i;
+    state_ranges();
+    for (i = 0; i < s_nranges; i++) {
+        size_t n = s_ranges[i].hi - s_ranges[i].lo;
+        memcpy(GP(s_ranges[i].lo), s, n);
+        s += n;
+    }
+    { uint32_t *r = rng_seed(); if (r) *r = rng; }
+}
+
 /* Log the 4 KB pages where a saved state and the live memory differ (sync test diagnosis). */
 static void state_diff_live(uint32_t f, const uint8_t *saved)
 {
@@ -499,9 +540,46 @@ static int   s_draw_resim;                    /* MVC2_NET_DRAWRESIM=1: re-simula
 extern volatile int xbox_nv2a_skip_draws;     /* runtime patch 0036 */
 extern int mvc2_gpu_drain(unsigned ms);       /* recomp_manual.c */
 
+/* MVC2_FAST=1 with MVC2_REPLAY=: a replay fast forwards through its fights, with no vblank wait and no pacing. Only the fights: a fight runs on the session's fixed clock and waited reads, one pad poll a frame, whatever
+ * the speed, but the intro and the menus before it do not (unpaced, a replay differs by frame 540). */
+int mvc2_fast_forward(void)
+{
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("MVC2_FAST"); v = e && e[0] && e[0] != '0' && getenv("MVC2_REPLAY") != NULL; }
+    return v;
+}
+/* Fast forward now: holding Tab (offline, anywhere), or MVC2_FAST=1 in a replay (its fights only, see above). Outside
+ * a fight it can change what a recording replays: screens that wait on a sound (the title) run fewer frames. Asked
+ * from the game's thread only: the key is read there. MVC2_FAST_FROM=n (tests): a replay fast everywhere from frame n
+ * (matched from 560 on in a 2.4-minute session; from 400 it differed at 540, the title). */
+int mvc2_fast_now(void)
+{
+    extern uint32_t mvc2_teams_fight_frames(void);
+    extern int xbox_FramebufferKeyDown(int vk);
+    static int was;
+    int now;
+    static int from = -2;
+    if (from == -2) { const char *e = getenv("MVC2_FAST_FROM"); from = e ? atoi(e) : -1; }   /* test: fast everywhere from frame */
+    if (s_mode != M_OFF || GetCurrentThreadId() != s_main_tid) now = 0;
+    else if (from >= 0 && mvc2_fast_forward()) { extern int mvc2_session_frame(void); now = mvc2_session_frame() >= from; }
+    else {
+        int fight = mvc2_teams_fight_frames() > 1;
+        now = (fight && mvc2_fast_forward()) || xbox_FramebufferKeyDown(0x09) != 0;   /* VK_TAB: anywhere offline */
+        if (now && !fight && !mvc2_fast_forward()) {   /* menus fast: a recording notes it (it may replay differently) */
+            extern void mvc2_session_fast(void);
+            mvc2_session_fast();
+        }
+    }
+#ifndef _WIN32
+    { extern void mvc2_menu_notice(const char *text); if (now && !was && !mvc2_fast_forward()) mvc2_menu_notice("FAST FORWARD"); }
+#endif
+    was = now;
+    return now;
+}
+
 int mvc2_net_fast(void)
 {
-    return s_fast || (s_turbo && GetCurrentThreadId() == s_main_tid);
+    return s_fast || ((s_turbo || mvc2_fast_now()) && GetCurrentThreadId() == s_main_tid);
 }
 
 /* Offline host pacing replaces only the main game's explicit wait immediately before its swap.
@@ -738,7 +816,8 @@ void mvc2_net_local_time(void)
 {
     extern void sub_0020D465(void);
     uint32_t st = G32(g_esp);
-    if (s_mode == M_NET || s_mode == M_WATCH || s_mode == M_SYNCTEST) {
+    extern int mvc2_session_deterministic(void);   /* a session recording or replay (mvc2_session.c) */
+    if (s_mode == M_NET || s_mode == M_WATCH || s_mode == M_SYNCTEST || (s_mode == M_OFF && mvc2_session_deterministic())) {
         uint32_t t = (10u * 60u + 10u) * 60u + s_run_frame / 60u;
         uint16_t v[8] = { 2000, 1, 6, 1, 0, 0, 0, 0 };          /* Saturday 1 January 2000 */
         int i;
@@ -1312,7 +1391,8 @@ static int s_readwait = 1;
 void mvc2_net_read_poll(uint32_t req)
 {
     DWORD t0;
-    if (!s_readwait || (s_mode != M_NET && s_mode != M_WATCH) || !req || (int8_t)GP(req + 1)[0] != 2 || GetCurrentThreadId() != s_main_tid) return;
+    extern int mvc2_session_deterministic(void);
+    if (!s_readwait || (s_mode != M_NET && s_mode != M_WATCH && !(s_mode == M_OFF && mvc2_session_deterministic())) || !req || (int8_t)GP(req + 1)[0] != 2 || GetCurrentThreadId() != s_main_tid) return;
     t0 = GetTickCount();
     while ((int8_t)GP(req + 1)[0] == 2 && GetTickCount() - t0 < 3000) Sleep(1);
     s_lw_waits++;
@@ -1699,6 +1779,7 @@ void mvc2_net_run_frame(void)
 #ifndef _WIN32
         { extern int mvc2_menu_frame_begin(void); s_offline_paced = mvc2_menu_frame_begin(); }
 #endif
+        { extern void mvc2_savestate_frame_top(void); mvc2_savestate_frame_top(); }   /* debug savestates */
         run_one(0, s_frame);
 #ifndef _WIN32
         { extern void mvc2_menu_frame_end(void); s_offline_paced = 0; mvc2_menu_frame_end(); }
@@ -1930,7 +2011,11 @@ void mvc2_net_init(void)
         s_remote_confirmed = (uint32_t)s_delay;
         s_local_next = (uint32_t)s_delay;
     }
-    if (s_mode == M_OFF) return;
+    if (s_mode == M_OFF) {   /* offline: a session recording, or a replay of one (mvc2_session.c) */
+        extern void mvc2_session_init(void);
+        mvc2_session_init();
+        return;
+    }
     snprintf(path, sizeof path, "%s\\netplay.log", mvc2_data_dir());
     s_log = fopen(path, "w");
     if (s_mode == M_SYNCTEST || s_mode == M_NET) state_init();

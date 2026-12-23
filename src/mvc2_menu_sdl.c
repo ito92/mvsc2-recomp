@@ -49,6 +49,10 @@ extern volatile int xbox_input_block, xbox_input_start_hold_ms, xbox_apu_hold, x
 extern int xbox_nv2a_skip_frame;
 extern int (*xbox_fbsdl_event_hook)(const SDL_Event *ev);
 extern int (*xbox_fbsdl_overlay_hook)(SDL_Renderer *ren, SDL_Window *win);
+void mvc2_savestate_request(int what, int slot);   /* mvc2_savestate.c */
+int mvc2_savestate_slot(void);
+void mvc2_savestate_set_slot(int k);
+int mvc2_savestate_used(int k);
 extern void (*xbox_nv2a_frame_hook)(void);
 extern int  xbox_InputPadCount(void);
 extern void xbox_InputPadName(int port, char *out, size_t n);
@@ -81,20 +85,28 @@ static _Atomic int s_late, s_pace_reset;
 /* The menu's lines, on three pages: the main one, PLAYER INPUTS and DEBUG. */
 enum { ITEM_SCALE, ITEM_FSKIP, ITEM_TEAM1, ITEM_TEAM2, ITEM_CONTROLS, ITEM_FIGHTERS, ITEM_PASSIST, ITEM_PTAG, ITEM_INPUTS,
        ITEM_DEBUG, ITEM_RESUME, ITEM_P1, ITEM_P2, ITEM_P3, ITEM_P4, ITEM_UNLOCK, ITEM_GAMEDIR, ITEM_BACK,
-       ITEM_F11, ITEM_F12, ITEM_F13, ITEM_F21, ITEM_F22, ITEM_F23, ITEM_TARGET, ITEM_QUIT, ITEM_VSH, ITEM_COUNT };
+       ITEM_F11, ITEM_F12, ITEM_F13, ITEM_F21, ITEM_F22, ITEM_F23, ITEM_TARGET, ITEM_QUIT, ITEM_VSH, ITEM_SIM,
+       ITEM_SSLOT, ITEM_SSAVE, ITEM_SLOAD, ITEM_SREPLAY, ITEM_RECORD, ITEM_P5, ITEM_P6, ITEM_RANDOM, ITEM_COUNT };
+#define NPLAYERS 6                                /* the toolkit's player ports (xinput_device.c): 4 the game reads, 2 more */
+/* The player a PLAYER n line is for, 0-5, or -1. */
+static int player_item(int it) { return it >= ITEM_P1 && it <= ITEM_P4 ? it - ITEM_P1 : it == ITEM_P5 ? 4 : it == ITEM_P6 ? 5 : -1; }
 enum { PAGE_MAIN, PAGE_INPUTS, PAGE_DEBUG, PAGE_FIGHTERS };
 static const int k_page_main[] = { ITEM_SCALE, ITEM_FSKIP, ITEM_TARGET, ITEM_TEAM1, ITEM_TEAM2, ITEM_CONTROLS, ITEM_FIGHTERS,
-                                   ITEM_PASSIST, ITEM_PTAG, ITEM_INPUTS, ITEM_DEBUG, ITEM_RESUME, ITEM_QUIT };
-static const int k_page_inputs[] = { ITEM_P1, ITEM_P2, ITEM_P3, ITEM_P4, ITEM_BACK };
+                                   ITEM_SIM, ITEM_PASSIST, ITEM_PTAG, ITEM_INPUTS, ITEM_DEBUG, ITEM_RESUME, ITEM_QUIT };
+static const int k_page_inputs[] = { ITEM_P1, ITEM_P2, ITEM_P3, ITEM_P4, ITEM_P5, ITEM_P6, ITEM_BACK };
 static const int k_page_fighters[] = { ITEM_F11, ITEM_F12, ITEM_F13, ITEM_F21, ITEM_F22, ITEM_F23, ITEM_BACK };
 #ifdef __ANDROID__
-static const int k_page_debug[] = { ITEM_UNLOCK, ITEM_VSH, ITEM_GAMEDIR, ITEM_BACK };
+static const int k_page_debug[] = { ITEM_UNLOCK, ITEM_RANDOM, ITEM_VSH, ITEM_SSLOT, ITEM_SSAVE, ITEM_SLOAD, ITEM_SREPLAY,
+                                     ITEM_RECORD, ITEM_GAMEDIR, ITEM_BACK };
 #elif defined(__APPLE__)
-static const int k_page_debug[] = { ITEM_UNLOCK, ITEM_VSH, ITEM_BACK };
+static const int k_page_debug[] = { ITEM_UNLOCK, ITEM_RANDOM, ITEM_VSH, ITEM_SSLOT, ITEM_SSAVE, ITEM_SLOAD, ITEM_SREPLAY,
+                                     ITEM_RECORD, ITEM_BACK };
 #else
-static const int k_page_debug[] = { ITEM_UNLOCK, ITEM_BACK };
+static const int k_page_debug[] = { ITEM_UNLOCK, ITEM_RANDOM, ITEM_BACK };
 #endif
 static int s_gamedir_forgotten;
+static int s_record = 1;                      /* record_sessions= (mvc2_session.c reads it at the start) */
+int mvc2_sim_setting(void);
 
 /* Android: the activity forgets the game folder, and the next start asks for it again (MvC2Activity.java). */
 static void forget_game_folder(void)
@@ -134,13 +146,17 @@ extern int  mvc2_unlocks_active(void);
 extern void mvc2_unlocks_live(int on);
 
 /* Where each player's input comes from (the toolkit's xinput_device.c): -1 auto (controller n plays player n, the
- * keyboard player 1), 0 nobody, 1 the keyboard (and the touch buttons, which are keys), 2-5 controller 1-4 in the
- * order listed. */
-extern volatile int xbox_input_assign[4];
+ * keyboard player 1), 0 nobody, 1 the keyboard (and the touch buttons, which are keys), 2-7 controller 1-6 in the
+ * order listed. Players 5 and 6 are read by mvc2_teams.c: the game has four controllers. */
+extern volatile int xbox_input_assign[NPLAYERS];
+extern int  mvc2_random_teams(void);        /* mvc2_bot.c: DEBUG > RANDOM CHARACTERS */
+extern void mvc2_random_teams_set(int on);
+int  mvc2_sim_on(void);           /* mvc2_sim.c */
+void mvc2_sim_set(int on);
 extern int xbox_InputBindPad(int port, SDL_JoystickID id);
 extern void xbox_InputSetBinding(int port, const char *identity);
 extern void xbox_InputGetBinding(int port, char *out, size_t n);
-static const int k_assign_cycle[] = { -1, 1, 2, 3, 4, 5, 0 };
+static const int k_assign_cycle[] = { -1, 1, 2, 3, 4, 5, 6, 7, 0 };
 #define NASSIGN ((int)(sizeof k_assign_cycle / sizeof k_assign_cycle[0]))
 
 /* Fighters per team and a controller per fighter: mvc2_teams.c */
@@ -187,9 +203,8 @@ static void save_settings(void)
         fprintf(f, "resolution=%d\nframeskip=%d\ntarget_fps=%d\nvertex_shaders=%d\nteam1=%d\nteam2=%d\npad_per_fighter=%d\n", k_pcts[s_res],
                 skip < 0 ? 0 : skip, s_target_fps, s_gpu_vsh, t1, t2,
                 mvc2_teams_per_fighter());
-        fprintf(f, "input1=%d\ninput2=%d\ninput3=%d\ninput4=%d\n", xbox_input_assign[0], xbox_input_assign[1],
-                xbox_input_assign[2], xbox_input_assign[3]);
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < NPLAYERS; ++i) fprintf(f, "input%d=%d\n", i + 1, xbox_input_assign[i]);
+        for (int i = 0; i < NPLAYERS; ++i) {
             char identity[112];
             xbox_InputGetBinding(i, identity, sizeof identity);
             if (identity[0]) fprintf(f, "binding%d=%s\n", i + 1, identity);
@@ -197,6 +212,8 @@ static void save_settings(void)
         fprintf(f, "fighter_players=%d,%d,%d,%d,%d,%d\n", mvc2_teams_fighter_player(0, 0), mvc2_teams_fighter_player(0, 1),
                 mvc2_teams_fighter_player(0, 2), mvc2_teams_fighter_player(1, 0), mvc2_teams_fighter_player(1, 1),
                 mvc2_teams_fighter_player(1, 2));
+        fprintf(f, "simultaneous=%d\n", mvc2_sim_setting());
+        fprintf(f, "record_sessions=%d\n", s_record);
         fprintf(f, "partner_assist=%s\npartner_tag=%s\n", mvc2_teams_button_name(mvc2_teams_partner_button(0)),
                 mvc2_teams_button_name(mvc2_teams_partner_button(1)));
     }
@@ -214,7 +231,7 @@ static int res_index(int pct)
 static void load_settings(void)
 {
     FILE *f = fopen(ini_path(), "r");
-    char line[160], bindings[4][112] = {{0}};
+    char line[160], bindings[NPLAYERS][112] = {{0}};
     const char *e;
     int t1 = 3, t2 = 3, pf = 0, skip = 0, target = 0;
     while (f && fgets(line, sizeof line, f)) {
@@ -225,6 +242,8 @@ static void load_settings(void)
         else if (!strncmp(line, "team1=", 6)) t1 = atoi(line + 6);
         else if (!strncmp(line, "team2=", 6)) t2 = atoi(line + 6);
         else if (!strncmp(line, "pad_per_fighter=", 16)) pf = atoi(line + 16);
+        else if (!strncmp(line, "record_sessions=", 16)) s_record = atoi(line + 16) != 0;   /* read by mvc2_session.c */
+        else if (!strncmp(line, "simultaneous=", 13)) mvc2_sim_set(atoi(line + 13) != 0);   /* MVC2_SIM overrides (mvc2_sim.c) */
         else if (!strncmp(line, "fighter_players=", 16)) {
             char *q = line + 16;
             int i;
@@ -240,17 +259,17 @@ static void load_settings(void)
             for (i = 0; i < mvc2_teams_button_count(); i++)
                 if (!strcmp(v, mvc2_teams_button_name(i))) mvc2_teams_set_partner_button(which, i);
         }
-        else if (!strncmp(line, "input", 5) && line[5] >= '1' && line[5] <= '4' && line[6] == '=') {
+        else if (!strncmp(line, "input", 5) && line[5] >= '1' && line[5] < '1' + NPLAYERS && line[6] == '=') {
             int v = atoi(line + 7);
-            xbox_input_assign[line[5] - '1'] = v >= -1 && v <= 5 ? v : -1;
+            xbox_input_assign[line[5] - '1'] = v >= -1 && v <= 1 + NPLAYERS ? v : -1;
         }
-        else if (!strncmp(line, "binding", 7) && line[7] >= '1' && line[7] <= '4' && line[8] == '=') {
+        else if (!strncmp(line, "binding", 7) && line[7] >= '1' && line[7] < '1' + NPLAYERS && line[8] == '=') {
             char *v = line + 9;
             v[strcspn(v, "\r\n")] = 0;
             snprintf(bindings[line[7] - '1'], sizeof bindings[0], "%s", v);
         }
     }
-    for (int i = 0; i < 4; ++i)
+    for (int i = 0; i < NPLAYERS; ++i)
         if (bindings[i][0]) xbox_InputSetBinding(i, bindings[i]);
     mvc2_teams_set_size(t1, t2);           /* MVC2_TEAM_SIZE and MVC2_PAD_PER_FIGHTER override these (mvc2_teams.c) */
     mvc2_teams_set_per_fighter(pf);
@@ -282,6 +301,7 @@ int mvc2_menu_frame_begin(void)
     }
     while (s_open && s_paused) SDL_Delay(5);
     if (!enabled) return 0;
+    { extern int mvc2_fast_now(void); if (mvc2_fast_now()) return 0; }   /* a replay fast forwarding */
 
     now = xbox_HostNowNs();
     reset = atomic_load(&s_pace_reset);
@@ -414,20 +434,24 @@ static void change(int dir)
         t[it - ITEM_TEAM1] = (t[it - ITEM_TEAM1] - 1 + dir + 3) % 3 + 1;
         mvc2_teams_set_size(t[0], t[1]);
     } else if (it == ITEM_CONTROLS) mvc2_teams_set_per_fighter(!mvc2_teams_per_fighter());
+    else if (it == ITEM_SIM) mvc2_sim_set(!mvc2_sim_on());
+    else if (it == ITEM_SSLOT) mvc2_savestate_set_slot(mvc2_savestate_slot() + dir);
+    else if (it == ITEM_RECORD) s_record = !s_record;
     else if (it == ITEM_PASSIST || it == ITEM_PTAG) {
         int which = it == ITEM_PTAG, n = mvc2_teams_button_count();
         int i = (mvc2_teams_partner_button(which) + dir + n) % n;
         if (i == mvc2_teams_partner_button(!which)) i = (i + dir + n) % n;   /* the other's: step past it */
         mvc2_teams_set_partner_button(which, i);
-    } else if (it >= ITEM_P1 && it <= ITEM_P4) {
-        int port = it - ITEM_P1, k = 0;
+    } else if (player_item(it) >= 0) {
+        int port = player_item(it), k = 0;
         while (k < NASSIGN && k_assign_cycle[k] != xbox_input_assign[port]) k++;
         xbox_InputSetBinding(port, "");
         xbox_input_assign[port] = k_assign_cycle[((k < NASSIGN ? k : 0) + dir + NASSIGN) % NASSIGN];
     } else if (it >= ITEM_F11 && it <= ITEM_F23) {
-        int k = it - ITEM_F11, v = mvc2_teams_fighter_player(k / 3, k % 3);   /* -1 auto, 0-3 */
-        mvc2_teams_set_fighter_player(k / 3, k % 3, (v + 1 + dir + 5) % 5 - 1);
+        int k = it - ITEM_F11, v = mvc2_teams_fighter_player(k / 3, k % 3);   /* -1 auto, 0-5 */
+        mvc2_teams_set_fighter_player(k / 3, k % 3, (v + 1 + dir + NPLAYERS + 1) % (NPLAYERS + 1) - 1);
     } else if (it == ITEM_UNLOCK) mvc2_unlocks_live(!mvc2_unlocks_active());
+    else if (it == ITEM_RANDOM) mvc2_random_teams_set(!mvc2_random_teams());
     else if (it == ITEM_VSH) s_gpu_vsh = !s_gpu_vsh;
     else if (it == ITEM_GAMEDIR && !s_gamedir_forgotten) forget_game_folder();
 }
@@ -448,6 +472,10 @@ static void confirm(void)
 {
     int it = CUR;
     if (it == ITEM_RESUME) close_menu();
+    else if (it >= ITEM_SSAVE && it <= ITEM_SREPLAY) {   /* at the game's next frame: when the menu has closed */
+        mvc2_savestate_request(it - ITEM_SSAVE + 1, -1);
+        close_menu();
+    }
     else if (it == ITEM_QUIT) {
         SDL_Event ev;
         SDL_zero(ev);
@@ -455,8 +483,8 @@ static void confirm(void)
         save_settings();
         if (SDL_PushEvent(&ev) == 1) fprintf(stderr, "[MENU] quit\n");
     }
-    else if (it >= ITEM_P1 && it <= ITEM_P4) {
-        s_bind_port = it - ITEM_P1;
+    else if (player_item(it) >= 0) {
+        s_bind_port = player_item(it);
         s_axis_x = s_axis_y = 0;
     }
     else if (it == ITEM_INPUTS) { s_ret_sel = s_sel; go_page(PAGE_INPUTS, 0); }
@@ -686,6 +714,15 @@ static void fill(SDL_Renderer *ren, int x, int y, int w, int h, Uint8 r, Uint8 g
     SDL_RenderFillRect(ren, &rc);
 }
 
+/* A short line at the top left for 2 seconds (debug savestates). Set from the game's thread. */
+static char s_notice[48];
+static _Atomic uint32_t s_notice_until;
+void mvc2_menu_notice(const char *t)
+{
+    snprintf(s_notice, sizeof s_notice, "%s", t);
+    atomic_store(&s_notice_until, SDL_GetTicks() + 2000);
+}
+
 static const char *item_label(int it)
 {
     static const char *const l[ITEM_COUNT] = {
@@ -693,7 +730,9 @@ static const char *item_label(int it)
         "PARTNER ASSIST", "PARTNER TAG",
         "PLAYER INPUTS", "DEBUG", "RESUME", "PLAYER 1", "PLAYER 2", "PLAYER 3", "PLAYER 4", "UNLOCK ALL CHARACTERS",
         "GAME FOLDER", "BACK", "TEAM 1 FIGHTER 1", "TEAM 1 FIGHTER 2", "TEAM 1 FIGHTER 3", "TEAM 2 FIGHTER 1",
-        "TEAM 2 FIGHTER 2", "TEAM 2 FIGHTER 3", "TARGET FPS", "QUIT GAME", "VERTEX SHADERS" };
+        "TEAM 2 FIGHTER 2", "TEAM 2 FIGHTER 3", "TARGET FPS", "QUIT GAME", "VERTEX SHADERS", "SIMULTANEOUS",
+        "STATE SLOT", "SAVE STATE", "LOAD STATE", "REPLAY INPUTS", "RECORD SESSIONS", "PLAYER 5", "PLAYER 6",
+        "RANDOM CHARACTERS" };
     return l[it];
 }
 
@@ -708,19 +747,37 @@ static const char *item_hint(int it)
     case ITEM_FIGHTERS: return "WHICH PLAYER PLAYS EACH FIGHTER, WITH 1 PER FIGHTER.";
     case ITEM_F11: case ITEM_F12: case ITEM_F13: case ITEM_F21: case ITEM_F22: case ITEM_F23:
         return "AUTO: PLAYERS IN ORDER, TEAM 1 FIRST (FIGHTER = PICK ORDER).";
+    case ITEM_SIM: return "WHOLE TEAM ON SCREEN. PARTNERS NEED 1 PER FIGHTER PLAYERS.";
+    case ITEM_SSLOT: return "KEYBOARD: F5 SAVE, F6 SLOT, F7 LOAD, F8 REPLAY.";
+    case ITEM_SSAVE: return "IN A FIGHT. RECORDS ALL PADS FROM HERE ON.";
+    case ITEM_SLOAD: return "BACK TO THE SAVED MOMENT. PADS LIVE.";
+    case ITEM_SREPLAY: return "BACK TO THE SAVED MOMENT, PLAYS THE RECORDED PADS.";
+    case ITEM_RECORD: return "INPUTS FROM THE START TO DATA/RECORDINGS. F5: A MARK.";
     case ITEM_PASSIST: return "PER FIGHTER, OFF SCREEN: CALL YOUR FIGHTER AS AN ASSIST.";
     case ITEM_PTAG: return "PER FIGHTER, OFF SCREEN: TAG YOUR FIGHTER IN.";
     case ITEM_INPUTS: return "WHICH KEYBOARD OR GAMEPAD PLAYS EACH PLAYER.";
     case ITEM_DEBUG: return "UNLOCKS AND OTHER TOOLS.";
-    case ITEM_P1: case ITEM_P2: case ITEM_P3: case ITEM_P4:
+    case ITEM_P1: case ITEM_P2: case ITEM_P3: case ITEM_P4: case ITEM_P5: case ITEM_P6:
         return s_bind_port >= 0 ? "PRESS A BUTTON ON THE GAMEPAD. BACK CANCELS." : "A/ENTER: BIND GAMEPAD. LEFT/RIGHT: CHOOSE INPUT.";
     case ITEM_UNLOCK: return "EVERY CHARACTER, COLOR, STAGE AND ARTWORK. YOUR SAVE KEEPS ITS OWN.";
+    case ITEM_RANDOM: return "EACH MATCH: RANDOM TEAMS. ANY PICK GIVES THE DRAWN ONE. OFFLINE.";
     case ITEM_GAMEDIR: return "PICK THE FOLDER WITH DEFAULT.XBE AGAIN, AT THE NEXT START.";
     case ITEM_BACK: return "BACK TO THE MAIN PAGE.";
     case ITEM_QUIT: return "CLOSE THE GAME AND SAVE MENU SETTINGS.";
     case ITEM_VSH: return "GPU: TRANSLATED SHADERS. CPU: INTERPRETER. APPLIES ON RESUME.";
     default: return "BACK TO THE GAME.";
     }
+}
+
+/* A keyboard player's area when two or more players are given the keyboard (the toolkit splits it, in port order:
+ * 0 left half, 1 right half, 2 keypad, 3+ none), else -1: one keyboard player has every key. Port NPLAYERS (none)
+ * asks only whether the keyboard is split. */
+static int keyboard_area(int port)
+{
+    int i, n = 0, rank = 0;
+    for (i = 0; i < NPLAYERS; i++)
+        if (xbox_input_assign[i] == 1) { if (i < port) rank++; n++; }
+    return n < 2 ? -1 : rank;
 }
 
 /* The value shown on the right of a line, "" for none. */
@@ -741,6 +798,10 @@ static void item_value(int it, char *buf, size_t n)
         else snprintf(buf, n, "%d FPS", s_target_fps);
     } else if (it == ITEM_TEAM1 || it == ITEM_TEAM2) snprintf(buf, n, "%d", t[it - ITEM_TEAM1]);
     else if (it == ITEM_CONTROLS) snprintf(buf, n, "%s", mvc2_teams_per_fighter() ? "1 PER FIGHTER" : "1 PER TEAM");
+    else if (it == ITEM_SIM) snprintf(buf, n, "%s", mvc2_sim_on() ? "ON" : "OFF");
+    else if (it == ITEM_SSLOT) snprintf(buf, n, "%d%s", mvc2_savestate_slot() + 1, mvc2_savestate_used(mvc2_savestate_slot()) ? "" : " (EMPTY)");
+    else if (it >= ITEM_SSAVE && it <= ITEM_SREPLAY) snprintf(buf, n, "A");
+    else if (it == ITEM_RECORD) snprintf(buf, n, "%s", s_record ? "ON" : "OFF");
     else if (it == ITEM_PASSIST || it == ITEM_PTAG)
         snprintf(buf, n, "%s", mvc2_teams_button_name(mvc2_teams_partner_button(it == ITEM_PTAG)));
     else if (it == ITEM_INPUTS || it == ITEM_DEBUG || it == ITEM_FIGHTERS) snprintf(buf, n, ">");
@@ -750,16 +811,20 @@ static void item_value(int it, char *buf, size_t n)
         else if (v < 0) snprintf(buf, n, "AUTO (P%d)", mvc2_teams_auto_player(k / 3, k % 3) + 1);
         else snprintf(buf, n, "PLAYER %d", v + 1);
     }
-    else if (it >= ITEM_P1 && it <= ITEM_P4) {
-        int a = xbox_input_assign[it - ITEM_P1];
+    else if (player_item(it) >= 0) {
+        int a = xbox_input_assign[player_item(it)];
         char identity[112];
-        xbox_InputGetBinding(it - ITEM_P1, identity, sizeof identity);
-        if (s_bind_port == it - ITEM_P1) snprintf(buf, n, "PRESS BUTTON");
+        xbox_InputGetBinding(player_item(it), identity, sizeof identity);
+        if (s_bind_port == player_item(it)) snprintf(buf, n, "PRESS BUTTON");
         else if (a == -1) snprintf(buf, n, "AUTO");
         else if (a == 0) snprintf(buf, n, "%s", identity[0] ? "DISCONNECTED" : "NONE");
-        else if (a == 1) snprintf(buf, n, "KEYBOARD");
+        else if (a == 1) {
+            int z = keyboard_area(player_item(it));
+            snprintf(buf, n, "%s", z < 0 ? "KEYBOARD" : z < 3 ? (const char *[]){ "KEYS: LEFT", "KEYS: RIGHT", "KEYS: KEYPAD" }[z] : "KEYS: NONE LEFT");
+        }
         else snprintf(buf, n, "GAMEPAD %d", a - 1);
     } else if (it == ITEM_UNLOCK) snprintf(buf, n, "%s", mvc2_unlocks_active() ? "ON" : "OFF");
+    else if (it == ITEM_RANDOM) snprintf(buf, n, "%s", mvc2_net_session() ? "OFF (NETPLAY)" : mvc2_random_teams() ? "ON" : "OFF");
     else if (it == ITEM_VSH) snprintf(buf, n, "%s", s_gpu_vsh ? "GPU" : "CPU");
     else if (it == ITEM_GAMEDIR) snprintf(buf, n, "%s", s_gamedir_forgotten ? "ASKS NEXT START" : "CHANGE");
 }
@@ -782,7 +847,7 @@ static void draw(SDL_Renderer *ren)
     text(ren, 320 - text_w(sub, 1) / 2, py + 38, 1, sub, 150, 160, 190);
 
     y = py + 58;
-    for (i = 0; i < k_pages[s_page].n; i++, y += 26) {
+    for (i = 0; i < k_pages[s_page].n; i++, y += k_pages[s_page].n > 13 ? 24 : 26) {
         int it = k_pages[s_page].items[i], sel = i == s_sel;
         if (sel) fill(ren, px + 12, y - 5, pw - 24, 24, 60, 80, 150, 200);
         text(ren, px + 24, y, 2, item_label(it), 255, 255, 255);
@@ -805,24 +870,44 @@ static void draw(SDL_Renderer *ren)
         text(ren, px + 24, y, 2, buf, 120, 220, 140);
         y += 20;
         if (!npads) text(ren, px + 24, y, 1, "NONE: THE KEYBOARD / TOUCH BUTTONS PLAY", 190, 200, 220);
-        for (i = 0; i < 4 && s_page == PAGE_INPUTS; i++) {   /* each gamepad, and the players it plays */
+        for (i = 0; i < NPLAYERS && s_page == PAGE_INPUTS; i++) {   /* each gamepad, and the players it plays */
             char name[64], who[24];
             int pl, o = 0;
             xbox_InputPadName(i, name, sizeof name);
             if (!name[0]) continue;
             if (strlen(name) > 40) name[40] = 0;
             who[0] = 0;
-            for (pl = 0; pl < 4; pl++) {
+            for (pl = 0; pl < NPLAYERS; pl++) {
                 int a = xbox_input_assign[pl], mine = a == 2 + i;
                 if (a == -1 && pl == i) {   /* auto: unless another player was given it */
                     int q; mine = 1;
-                    for (q = 0; q < 4; q++) if (q != pl && xbox_input_assign[q] == 2 + i) mine = 0;
+                    for (q = 0; q < NPLAYERS; q++) if (q != pl && xbox_input_assign[q] == 2 + i) mine = 0;
                 }
                 if (mine) o += snprintf(who + o, sizeof who - (size_t)o, "%sP%d", o ? "+" : "", pl + 1);
             }
             snprintf(buf, sizeof buf, "GAMEPAD %d  %-40s %s", i + 1, name, who[0] ? who : "-");
             text(ren, px + 24, y, 1, buf, 190, 200, 220);
             y += 12;
+        }
+        if (s_page == PAGE_INPUTS && keyboard_area(NPLAYERS) >= 0) {   /* the keyboard is split: who has which keys */
+            static const char *const k_area[3][2] = {
+                { "LEFT:   MOVE W A S D   START 1   BACK 2   LT Q   RT E",
+                  "        X R  Y T  WHITE Y   A F  B G  BLACK H" },
+                { "RIGHT:  MOVE ARROWS   START ENTER   BACK BACKSPACE   LT M   RT ,",
+                  "        X U  Y I  WHITE O   A J  B K  BLACK L" },
+                { "KEYPAD: MOVE 8 4 5 6   START STAR   BACK /   LT 0   RT .",
+                  "        X 7  Y 9  WHITE +   A 1  B 2  BLACK 3" },
+            };
+            int pl;
+            y += 6;
+            for (pl = 0; pl < NPLAYERS; pl++) {
+                int z = xbox_input_assign[pl] == 1 ? keyboard_area(pl) : -1;
+                if (z < 0) continue;
+                snprintf(buf, sizeof buf, "P%d %s", pl + 1, z < 3 ? k_area[z][0] : "NO KEYS LEFT: GIVE IT A GAMEPAD");
+                text(ren, px + 24, y, 1, buf, 255, 214, 64);
+                y += 12;
+                if (z < 3) { snprintf(buf, sizeof buf, "   %s", k_area[z][1]); text(ren, px + 24, y, 1, buf, 255, 214, 64); y += 12; }
+            }
         }
     }
 
@@ -883,7 +968,53 @@ static int overlay_hook(SDL_Renderer *ren, SDL_Window *win)
         if (s_axis_y) move(s_axis_y); else change(s_axis_x);
         s_axis_next = now + 140;
     }
-    if (s_open && ren) draw(ren);
+    if (ren && !s_open) {   /* a session being recorded: its frame number, to say where a bug is (mvc2_session.c) */
+        extern int mvc2_session_frame(void);
+        int f = mvc2_session_frame();
+        if (f >= 0) {
+            char t[24];
+            snprintf(t, sizeof t, "FRAME %d", f);
+            make_font(ren);
+            SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
+            fill(ren, 0, 0, text_w(t, 2) + 8, 20, 0, 0, 0, 150);
+            text(ren, 4, 3, 2, t, 200, 230, 255);
+        }
+    }
+    if (s_open && ren) {
+        draw(ren);
+        {   /* tests: MVC2_SHOT=<path>, and <path>.menu.req made: the window with the menu to <path>.menu.ppm */
+            static const char *shot;
+            static int checked;
+            char req[1024], out[1024];
+            FILE *f;
+            if (!checked) { checked = 1; shot = getenv("MVC2_SHOT"); }
+            if (shot) {
+                snprintf(req, sizeof req, "%s.menu.req", shot);
+                if ((f = fopen(req, "rb")) != NULL) {
+                    int w = 0, h = 0;
+                    uint8_t *px;
+                    fclose(f);
+                    remove(req);
+                    SDL_GetRendererOutputSize(ren, &w, &h);
+                    px = w > 0 && h > 0 ? (uint8_t *)malloc((size_t)w * (size_t)h * 3) : NULL;
+                    if (px && SDL_RenderReadPixels(ren, NULL, SDL_PIXELFORMAT_RGB24, px, w * 3) == 0) {
+                        snprintf(out, sizeof out, "%s.menu.ppm", shot);
+                        if ((f = fopen(out, "wb")) != NULL) { fprintf(f, "P6\n%d %d\n255\n", w, h); fwrite(px, 3, (size_t)w * (size_t)h, f); fclose(f); }
+                    }
+                    free(px);
+                }
+            }
+        }
+    }
+    else if (ren && (int32_t)(atomic_load(&s_notice_until) - now) > 0) {
+        char t[48];
+        memcpy(t, s_notice, sizeof t);
+        t[sizeof t - 1] = 0;
+        make_font(ren);
+        SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
+        fill(ren, 4, 22, text_w(t, 2) + 8, 22, 0, 0, 0, 170);
+        text(ren, 8, 26, 2, t, 255, 230, 90);
+    }
     return s_open || s_start_held;
 }
 

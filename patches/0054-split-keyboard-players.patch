@@ -1,0 +1,135 @@
+--- a/src/input/keyboard.c
++++ b/src/input/keyboard.c
+@@ -195,3 +195,87 @@
+     xbox_InputKeyboardState(out);
+     return 1;
+ }
++
++/* ---- several players on one keyboard ----------------------------------------------------------------------------
++ * With two or more ports given the keyboard (xinput_device.c), each keyboard player has an area of their own, in port
++ * order, instead of all of them reading the one map above: the left half, the right half, and the keypad (a full-size
++ * keyboard's). The d-pad, the four face buttons, White and Black, the triggers, Start and Back; no sticks (a title
++ * that walks on the stick also reads the d-pad, as MvC2 does). A fourth keyboard player has no keys. A keyboard that
++ * cannot report this many keys at once (rollover) drops some presses when several players press together. */
++#define Z_ROWS 14
++static const struct { const char *name; xbox_key_row row[Z_ROWS]; } k_zones[] = {
++    { "left: W A S D, R T Y / F G H, Q E, 1 2", {
++        { "W", { 'W' }, XBOX_KEY_BUTTON, XBOX_GAMEPAD_DPAD_UP, 0, "D-pad up" },
++        { "S", { 'S' }, XBOX_KEY_BUTTON, XBOX_GAMEPAD_DPAD_DOWN, 0, "D-pad down" },
++        { "A", { 'A' }, XBOX_KEY_BUTTON, XBOX_GAMEPAD_DPAD_LEFT, 0, "D-pad left" },
++        { "D", { 'D' }, XBOX_KEY_BUTTON, XBOX_GAMEPAD_DPAD_RIGHT, 0, "D-pad right" },
++        { "R", { 'R' }, XBOX_KEY_ANALOG, XBOX_BUTTON_X, 0, "X" },
++        { "T", { 'T' }, XBOX_KEY_ANALOG, XBOX_BUTTON_Y, 0, "Y" },
++        { "Y", { 'Y' }, XBOX_KEY_ANALOG, XBOX_BUTTON_WHITE, 0, "White" },
++        { "F", { 'F' }, XBOX_KEY_ANALOG, XBOX_BUTTON_A, 0, "A" },
++        { "G", { 'G' }, XBOX_KEY_ANALOG, XBOX_BUTTON_B, 0, "B" },
++        { "H", { 'H' }, XBOX_KEY_ANALOG, XBOX_BUTTON_BLACK, 0, "Black" },
++        { "Q", { 'Q' }, XBOX_KEY_ANALOG, XBOX_BUTTON_LTRIGGER, 0, "Left trigger" },
++        { "E", { 'E' }, XBOX_KEY_ANALOG, XBOX_BUTTON_RTRIGGER, 0, "Right trigger" },
++        { "1", { '1' }, XBOX_KEY_BUTTON, XBOX_GAMEPAD_START, 0, "START" },
++        { "2", { '2' }, XBOX_KEY_BUTTON, XBOX_GAMEPAD_BACK, 0, "BACK" } } },
++    { "right: arrows, U I O / J K L, M comma, Enter Backspace", {
++        { "Up", { XBOX_VK_UP }, XBOX_KEY_BUTTON, XBOX_GAMEPAD_DPAD_UP, 0, "D-pad up" },
++        { "Down", { XBOX_VK_DOWN }, XBOX_KEY_BUTTON, XBOX_GAMEPAD_DPAD_DOWN, 0, "D-pad down" },
++        { "Left", { XBOX_VK_LEFT }, XBOX_KEY_BUTTON, XBOX_GAMEPAD_DPAD_LEFT, 0, "D-pad left" },
++        { "Right", { XBOX_VK_RIGHT }, XBOX_KEY_BUTTON, XBOX_GAMEPAD_DPAD_RIGHT, 0, "D-pad right" },
++        { "U", { 'U' }, XBOX_KEY_ANALOG, XBOX_BUTTON_X, 0, "X" },
++        { "I", { 'I' }, XBOX_KEY_ANALOG, XBOX_BUTTON_Y, 0, "Y" },
++        { "O", { 'O' }, XBOX_KEY_ANALOG, XBOX_BUTTON_WHITE, 0, "White" },
++        { "J", { 'J' }, XBOX_KEY_ANALOG, XBOX_BUTTON_A, 0, "A" },
++        { "K", { 'K' }, XBOX_KEY_ANALOG, XBOX_BUTTON_B, 0, "B" },
++        { "L", { 'L' }, XBOX_KEY_ANALOG, XBOX_BUTTON_BLACK, 0, "Black" },
++        { "M", { 'M' }, XBOX_KEY_ANALOG, XBOX_BUTTON_LTRIGGER, 0, "Left trigger" },
++        { ",", { XBOX_VK_OEM_COMMA }, XBOX_KEY_ANALOG, XBOX_BUTTON_RTRIGGER, 0, "Right trigger" },
++        { "Enter", { XBOX_VK_RETURN }, XBOX_KEY_BUTTON, XBOX_GAMEPAD_START, 0, "START" },
++        { "Backspace", { XBOX_VK_BACK }, XBOX_KEY_BUTTON, XBOX_GAMEPAD_BACK, 0, "BACK" } } },
++    { "keypad: 8 4 5 6, 7 9 + / 1 2 3, 0 ., * /", {
++        { "Keypad 8", { XBOX_VK_NUMPAD8 }, XBOX_KEY_BUTTON, XBOX_GAMEPAD_DPAD_UP, 0, "D-pad up" },
++        { "Keypad 5", { XBOX_VK_NUMPAD0 + 5 }, XBOX_KEY_BUTTON, XBOX_GAMEPAD_DPAD_DOWN, 0, "D-pad down" },
++        { "Keypad 4", { XBOX_VK_NUMPAD4 }, XBOX_KEY_BUTTON, XBOX_GAMEPAD_DPAD_LEFT, 0, "D-pad left" },
++        { "Keypad 6", { XBOX_VK_NUMPAD6 }, XBOX_KEY_BUTTON, XBOX_GAMEPAD_DPAD_RIGHT, 0, "D-pad right" },
++        { "Keypad 7", { XBOX_VK_NUMPAD0 + 7 }, XBOX_KEY_ANALOG, XBOX_BUTTON_X, 0, "X" },
++        { "Keypad 9", { XBOX_VK_NUMPAD9 }, XBOX_KEY_ANALOG, XBOX_BUTTON_Y, 0, "Y" },
++        { "Keypad +", { XBOX_VK_ADD }, XBOX_KEY_ANALOG, XBOX_BUTTON_WHITE, 0, "White" },
++        { "Keypad 1", { XBOX_VK_NUMPAD0 + 1 }, XBOX_KEY_ANALOG, XBOX_BUTTON_A, 0, "A" },
++        { "Keypad 2", { XBOX_VK_NUMPAD2 }, XBOX_KEY_ANALOG, XBOX_BUTTON_B, 0, "B" },
++        { "Keypad 3", { XBOX_VK_NUMPAD0 + 3 }, XBOX_KEY_ANALOG, XBOX_BUTTON_BLACK, 0, "Black" },
++        { "Keypad 0", { XBOX_VK_NUMPAD0 }, XBOX_KEY_ANALOG, XBOX_BUTTON_LTRIGGER, 0, "Left trigger" },
++        { "Keypad .", { XBOX_VK_DECIMAL }, XBOX_KEY_ANALOG, XBOX_BUTTON_RTRIGGER, 0, "Right trigger" },
++        { "Keypad *", { XBOX_VK_MULTIPLY }, XBOX_KEY_BUTTON, XBOX_GAMEPAD_START, 0, "START" },
++        { "Keypad /", { XBOX_VK_DIVIDE }, XBOX_KEY_BUTTON, XBOX_GAMEPAD_BACK, 0, "BACK" } } },
++};
++#define NZONES ((int)(sizeof k_zones / sizeof k_zones[0]))
++
++int xbox_InputKeyboardZoneCount(void) { return NZONES; }
++const char *xbox_InputKeyboardZoneName(int zone) { return zone >= 0 && zone < NZONES ? k_zones[zone].name : "none"; }
++
++int xbox_InputKeyboardZonePoll(int zone, XBOX_INPUT_STATE *out)
++{
++    static DWORD packet;
++    InputBindings b;
++    uint8_t down[INPUT_KEY_COUNT];
++    const char *v = getenv("RECOMP_KEYBOARD");
++    if (!v || !*v || *v == '0')
++        return 0;
++    for (int vk = 0; vk < INPUT_KEY_COUNT; vk++)
++        down[vk] = s_key_down[vk];
++    memset(&b, 0, sizeof b);
++    b.diagonal = INPUT_DIAGONAL_FULL;
++    if (zone >= 0 && zone < NZONES)
++        for (int i = 0; i < Z_ROWS; i++) {
++            const xbox_key_row *r = &k_zones[zone].row[i];
++            int c = row_control(r), vk = r->vk[0];
++            if (c >= 0 && vk > 0 && b.count[c] < INPUT_BINDINGS_PER_CONTROL)
++                b.key[c][b.count[c]++] = (uint8_t)vk;
++        }
++    memset(out, 0, sizeof *out);
++    xbox_InputMap_KeysResolve(&b, down, &out->Gamepad);
++    out->dwPacketNumber = ++packet;
++    return 1;
++}
+--- a/src/input/keyboard.h
++++ b/src/input/keyboard.h
+@@ -119,6 +119,11 @@
+ /* 0 when RECOMP_KEYBOARD is off, else 1 with *out filled by
+  * xbox_InputKeyboardState(). */
+ int  xbox_InputKeyboardPoll(XBOX_INPUT_STATE *out);
++/* Several keyboard players (xinput_device.c): the pad keyboard area `zone` makes (0 the left half, 1 the right half,
++ * 2 the keypad; any other, no keys), 0 when RECOMP_KEYBOARD is off. */
++int  xbox_InputKeyboardZonePoll(int zone, XBOX_INPUT_STATE *out);
++int  xbox_InputKeyboardZoneCount(void);
++const char *xbox_InputKeyboardZoneName(int zone);
+ 
+ /* The map, row by row (tests, and the table in README.md). */
+ enum { XBOX_KEY_BUTTON, XBOX_KEY_ANALOG, XBOX_KEY_AXIS };
+--- a/src/input/xinput_device.c
++++ b/src/input/xinput_device.c
+@@ -759,6 +759,19 @@
+     return -1;
+ }
+ 
++/* A port given the keyboard. With one such port it reads the whole map; with two or more the keyboard is split, and the
++ * n-th of them (in port order) reads area n (keyboard.c: left half, right half, keypad). */
++static int keyboard_port_poll(DWORD dwPort, XBOX_INPUT_STATE *pState)
++{
++    int n = 0, rank = 0;
++    DWORD i;
++    for (i = 0; i < XBOX_MAX_CONTROLLERS; i++)
++        if (xbox_input_assign[i] == XBOX_INPUT_KEYBOARD) { if (i < dwPort) rank++; n++; }
++    if (n < 2)
++        return xbox_InputKeyboardPoll(pState);
++    return xbox_InputKeyboardZonePoll(rank, pState);
++}
++
+ /* A joystick SDL has no controller mapping for (a generic USB or Bluetooth
+  * pad) gets the common layout, so it plays rather than being ignored: buttons
+  * 0-3 A B X Y, 4-5 the shoulders, 6 Back, 7 Start, axes 0-1 the left stick,
+@@ -932,7 +945,7 @@
+     SDL_GameController *c = src >= 0 ? g_pads[src] : NULL;
+     if (!c || !SDL_GameControllerGetAttached(c)) {
+         g_controller_connected[dwPort] = FALSE;
+-        if (kb && xbox_InputKeyboardPoll(pState))
++        if (kb && keyboard_port_poll(dwPort, pState))
+             return ERROR_SUCCESS;
+         return ERROR_DEVICE_NOT_CONNECTED;
+     }

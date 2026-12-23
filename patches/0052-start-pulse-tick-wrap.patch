@@ -1,0 +1,30 @@
+--- a/src/input/xinput_device.c
++++ b/src/input/xinput_device.c
+@@ -884,16 +884,22 @@
+         /* Start held opens a title's menu (xbox_input_start_hold_ms): the
+          * game is not given it while it is down. Let go sooner, it gets a
+          * press of its own then, 100 ms long; held that long, none. */
+-        static DWORD down_at[XBOX_MAX_CONTROLLERS], pulse_until[XBOX_MAX_CONTROLLERS];
+-        static int was_down[XBOX_MAX_CONTROLLERS];
++        static DWORD down_at[XBOX_MAX_CONTROLLERS], pulse_at[XBOX_MAX_CONTROLLERS];
++        static int was_down[XBOX_MAX_CONTROLLERS], pulsing[XBOX_MAX_CONTROLLERS];
+         DWORD now = GetTickCount();
+         int down = (pState->Gamepad.wButtons & XBOX_GAMEPAD_START) != 0;
+         pState->Gamepad.wButtons &= (WORD)~XBOX_GAMEPAD_START;
+         if (down && !was_down[dwPort]) down_at[dwPort] = now;
+-        if (!down && was_down[dwPort] && now - down_at[dwPort] < (DWORD)xbox_input_start_hold_ms)
+-            pulse_until[dwPort] = now + 100;
++        if (!down && was_down[dwPort] && now - down_at[dwPort] < (DWORD)xbox_input_start_hold_ms) {
++            pulse_at[dwPort] = now;
++            pulsing[dwPort] = 1;
++        }
+         was_down[dwPort] = down;
+-        if ((LONG)(pulse_until[dwPort] - now) > 0)
++        /* Elapsed time, not a deadline compared with a signed difference: a deadline of 0 (no pulse yet) read
++         * as "still to come" whenever the tick count was past 2^31, so after 25 days of uptime Start was held
++         * for the next 25 and the title never saw a press. */
++        if (pulsing[dwPort] && now - pulse_at[dwPort] >= 100) pulsing[dwPort] = 0;
++        if (pulsing[dwPort])
+             pState->Gamepad.wButtons |= XBOX_GAMEPAD_START;
+     }
+     return rc;

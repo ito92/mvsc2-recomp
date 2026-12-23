@@ -1379,6 +1379,38 @@ static void gl_flip(void)
         if (s_rt[i].tex && s_rt[i].dirty && (readback_all() || s_rt[i].va == g_nv2a_flip_va)) {
             if (s_rt[i].va == g_nv2a_flip_va && readback_async(&s_rt[i])) { st_rbs++; continue; }
             readback(&s_rt[i]); st_rbs++; }
+    {   /* MVC2_SHOT=<path>: when <path>.req exists, the frame on screen goes to <path>.ppm and the request is removed
+         * (a bring-up tool, as RECOMP_PRESENT_SHOT is on Windows) */
+        static const char *shot = NULL; static int checked;
+        char req[512], out[512];
+        if (!checked) { checked = 1; shot = getenv("MVC2_SHOT"); }
+        if (shot) {
+            snprintf(req, sizeof req, "%s.req", shot);
+            FILE *rf = fopen(req, "rb");
+            if (rf) {
+                fclose(rf);
+                for (i = 0; i < MAX_RT; i++)
+                    if (s_rt[i].tex && s_rt[i].va == g_nv2a_flip_va && s_rt[i].bpp == 4) {
+                        const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset() + s_rt[i].va;
+                        FILE *f;
+                        uint32_t x, y;
+                        if (s_rt[i].dirty) readback(&s_rt[i]);   /* never over memory the game has since reused */
+                        snprintf(out, sizeof out, "%s.ppm", shot);
+                        if ((f = fopen(out, "wb")) != NULL) {
+                            fprintf(f, "P6\n%u %u\n255\n", s_rt[i].w, s_rt[i].h);
+                            for (y = 0; y < s_rt[i].h; y++)
+                                for (x = 0; x < s_rt[i].w; x++) {
+                                    const uint8_t *p = mem + y * s_rt[i].pitch + x * 4;   /* B G R A */
+                                    fputc(p[2], f); fputc(p[1], f); fputc(p[0], f);
+                                }
+                            fclose(f);
+                        }
+                        break;
+                    }
+                remove(req);
+            }
+        }
+    }
     st_flips++;
     st_flip += now_ms() - t0;
     stats_tick();
