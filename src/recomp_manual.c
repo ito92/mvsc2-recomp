@@ -609,6 +609,7 @@ static void call_fighter(void (*fn)(void), uint32_t f)
     fn();
     g_esp += 4;
 }
+static uint8_t s_flash_open[6];   /* a partner's flash seen: 1 timed, 2 open-ended */
 void mvc2_sim_superfreeze(void)
 {
     extern int mvc2_sim_on(void);
@@ -621,7 +622,14 @@ void mvc2_sim_superfreeze(void)
         if (f == p0 || f == p1) continue;
         bit = (uint8_t)(1u << (*(volatile uint8_t *)((uintptr_t)(f + 2) + g_xbox_mem_offset) & 7));
         v = *(volatile uint8_t *)((uintptr_t)(f + 0x25C) + g_xbox_mem_offset);
-        if (!(v & bit)) continue;
+        if (!(v & bit)) { s_flash_open[i] = 0; continue; }
+        {   /* a flash with no time of its own (started at 0: 255 ticks, or to the super's end) ends for the points
+             * after 44 ticks; a partner's has nothing to end it, and froze the opponents aiming at it for the whole
+             * super: ended as a point's is, by the timer's running out (at 1, sub_00058040's count reaches 0) */
+            volatile uint8_t *t = (volatile uint8_t *)((uintptr_t)(f + 0x25D) + g_xbox_mem_offset);
+            if (!s_flash_open[i]) s_flash_open[i] = *t == 0 ? 2 : 1;   /* 2: no time of its own */
+            if (s_flash_open[i] == 2 && *t != 0 && *t <= 212) *t = 1;
+        }
         call_fighter(sub_00058040, f);
         if (*(volatile uint8_t *)((uintptr_t)(f + 0x25C) + g_xbox_mem_offset) != v) call_fighter(sub_00057FD0, f);
     }
@@ -634,7 +642,12 @@ static void sim_fighter_update(void)
     int swapped;
     mvc2_sim_update_pre(f);
     swapped = mvc2_sim_input_begin(f);
+    {   /* a MUGEN character playing this fighter (mvc2_mugen.c) instead of its own update */
+        extern int mvc2_mugen_fighter_update(uint32_t fighter);
+        if (mvc2_mugen_fighter_update(f)) { if (swapped) mvc2_sim_input_end(); mvc2_sim_update_post(f); g_esp += 4; return; }
+    }
     sub_000566B0();
+    { extern void mvc2_mugen_fighter_post(uint32_t fighter); mvc2_mugen_fighter_post(f); }
     if (swapped) mvc2_sim_input_end();
     mvc2_sim_update_post(f);
 }

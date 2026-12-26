@@ -135,3 +135,14 @@ void mvc2_unlocks_before_save(void)
     G32(SAVE_GALLERY) = s_gallery[0]; G32(SAVE_GALLERY + 4) = s_gallery[1];
     G8(SAVE_STAGES) = s_stages;
 }
+
+/* Each frame: the live masks back to the player's own (a save's write-back, the game over's save in Arcade before a
+ * continue) while switched on: those are the player's real values now (as after a load), everything on again. */
+void mvc2_unlocks_frame(void)
+{
+    uint32_t sys;
+    if (!mvc2_unlocks_active() || !s_have_real || !g_xbox_mem_offset || !(sys = G32(SYS_PTR))) return;
+    if (G32(sys + 0x30) == ALL_LO && G32(sys + 0x34) == ALL_HI) return;
+    fprintf(stderr, "[UNLOCKS] the game put its own unlocks back (a save): on again\n");
+    mvc2_unlocks_after_load();
+}

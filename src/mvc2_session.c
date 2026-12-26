@@ -59,12 +59,14 @@ int mvc2_teams_partner_button(int which);
 void mvc2_teams_set_partner_button(int which, int i);
 int mvc2_sim_setting(void);
 void mvc2_sim_set(int on);
+void mvc2_desperation_set(int on);
+int mvc2_desperation_setting(void);
 int mvc2_unlocks_active(void);
 void mvc2_unlocks_force(int on);
 void mvc2_unlocks_live(int on);
 
 typedef struct {
-    int32_t t1, t2, per_fighter, player[6], sim, button[2], unlock;   /* unlock: bit 0 unlock all, bit 1 random characters */
+    int32_t t1, t2, per_fighter, player[6], sim, button[2], unlock;   /* unlock: bit 0 unlock all, bit 1 random characters, bit 2 desperation */
 } Settings;
 int mvc2_random_teams(void);
 void mvc2_random_teams_set(int on);
@@ -112,7 +114,7 @@ static void settings_now(Settings *s)
     s->sim = mvc2_sim_setting();
     s->button[0] = mvc2_teams_partner_button(0);
     s->button[1] = mvc2_teams_partner_button(1);
-    s->unlock = (mvc2_unlocks_active() ? 1 : 0) | (mvc2_random_teams() ? 2 : 0);
+    s->unlock = (mvc2_unlocks_active() ? 1 : 0) | (mvc2_random_teams() ? 2 : 0) | (mvc2_desperation_setting() ? 4 : 0);
 }
 
 static void settings_apply(const Settings *s)
@@ -126,6 +128,7 @@ static void settings_apply(const Settings *s)
     mvc2_teams_set_partner_button(1, s->button[1]);
     if ((s->unlock & 1) != (mvc2_unlocks_active() != 0)) mvc2_unlocks_live(s->unlock & 1);
     mvc2_random_teams_set(s->unlock >> 1 & 1);
+    mvc2_desperation_set(s->unlock >> 2 & 1);   /* older recordings: off, as they were played */
 }
 
 static const char *data_dir(void)
@@ -340,6 +343,11 @@ static void replay_until_pads(void)
             }
         } else { s_next_type = -1; break; }
         read_next();
+    }
+    {   /* MVC2_REPLAY_UNTIL=<frame> (tests): the replay stops there, the pads are live from then on */
+        static long until = -2;
+        if (until == -2) { const char *u = getenv("MVC2_REPLAY_UNTIL"); until = u && u[0] ? atol(u) : -1; }
+        if (until >= 0 && s_in && s_frame >= (uint32_t)until) s_next_type = -1;
     }
     if (s_next_type < 0 && s_in) {
         fprintf(stderr, "[SESSION] end of the recording at frame %u%s\n", s_frame, s_differs ? " (it differed)" : ", it matched");

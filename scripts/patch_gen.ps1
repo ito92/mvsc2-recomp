@@ -170,6 +170,13 @@ Edit-Sub 'sub_0009E530' 'mvc2_sim_superfreeze' {
   return (Sub1 $c '(loc_0009E5BB: ;\r?\n)' ('$1    { extern void mvc2_sim_superfreeze(void); mvc2_sim_superfreeze(); } /* mvc2: simultaneous fighters */' + "`n") 'sim superfreeze')
 }
 
+# Desperation mode (src/mvc2_desperation.c): sub_0005FB50 takes a hit's damage (ebx) from the victim's (edi) health at
+# loc_0005FBFC; the attacking side's multiplier is applied to it there.
+Edit-Sub 'sub_0005FB50' 'mvc2_desperation_damage' {
+  param($c)
+  return (Sub1 $c '(loc_0005FBFC: ;\r?\n)' ('$1    { extern uint32_t mvc2_desperation_damage(uint32_t, uint32_t); ebx = mvc2_desperation_damage(edi, ebx); } /* mvc2: desperation mode */' + "`n") 'desperation')
+}
+
 # The camera follows the two fighters sub_00013E20 takes from the team order (the points); in simultaneous mode
 # mvc2_sim_camera makes them the leftmost and rightmost fighter on screen, so partners scroll the screen too.
 # sub_00059EA0 says whether a hit becomes a hit-grab (Captain America's Final Justice and the like). One condition

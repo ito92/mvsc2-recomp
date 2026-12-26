@@ -627,6 +627,7 @@ int mvc2_net_snd_push(uint32_t cmd)
     SndFrame *q;
     uint32_t c[4], i;
     if (s_probing) return 1;                 /* thousands of unwatched frames would flood the sound thread */
+    { extern int mvc2_mugen_snd_mute(uint32_t cmd); if (mvc2_mugen_snd_mute(cmd)) return 1; }   /* a MUGEN stand-in's own sounds */
     if ((s_mode != M_NET && s_mode != M_SYNCTEST) || GetCurrentThreadId() != s_main_tid) return 0;
     memcpy(c, GP(cmd), sizeof c);
     q = &s_snd[s_run_frame % RING];

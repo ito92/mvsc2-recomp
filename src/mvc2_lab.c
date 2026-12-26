@@ -8,8 +8,11 @@
  *   dump <path>                   the six fighter structures (6 x 0x5C0) and the team order (24 bytes) to <path>
  *   rec <frames> <path>           the same, appended every frame for <frames> frames
  *   mem <addr> <len> <path>       any guest range to <path>
+ *   mrec <frames> <addr> <len> <path>  that range appended every frame (u32 frame first) for <frames> frames (4 at once)
  *   keys                          the keyboard keys (Windows virtual-key codes) the toolkit holds as down
  *   when8 <addr> <value> <line>   run <line> (any command above) once, on the first frame the byte equals <value>
+ *   at <frame> <line>             run <line> once, at the lab's frame <frame> (decimal) or the first one after
+ *   touch <path> [text]           create a file holding [text] (a shot request, <path>.req: text names it)
  *   say <text>                    echo to stderr with the frame number (to mark a log)
  *   state save|load|replay [slot] a debug savestate (mvc2_savestate.c), slot 1-4, at the next frame's top
  *   pad <n> <bits> <frames>       set the game's input bits (MVC2_IN_*, hex) of controller n's (0-3) pad entry
@@ -35,9 +38,13 @@ static Hold s_hold[NHOLD];
 static int s_nhold;
 static FILE *s_rec;
 static int s_rec_left;
+#define NMREC 4
+static FILE *s_mrec[NMREC];
+static int s_mrec_left[NMREC];
+static uint32_t s_mrec_addr[NMREC], s_mrec_len[NMREC];
 static uint32_t s_frame;
-#define NWHEN 16
-typedef struct { uint32_t addr; uint8_t val; char line[200]; } When;
+#define NWHEN 64
+typedef struct { uint32_t addr; uint8_t val; uint32_t at; char line[200]; } When;
 static When s_when[NWHEN];
 static int s_nwhen;
 typedef struct { uint32_t bits; int frames; } PadPress;
@@ -71,16 +78,18 @@ static void dump_to(FILE *f)
 
 static void run(char *line)
 {
-    char cmd[16] = "", a[64] = "", b[300] = "", c[300] = "";
-    int n = sscanf(line, "%15s %63s %299s %299s", cmd, a, b, c);
+    char cmd[16] = "", a[300] = "", b[300] = "", c[300] = "";
+    int n = sscanf(line, "%15s %299s %299s %299s", cmd, a, b, c);
     if (n < 1) return;
-    if (!strcmp(cmd, "when8") && n >= 4 && s_nwhen < NWHEN) {
+    if ((!strcmp(cmd, "when8") || !strcmp(cmd, "at")) && n >= 3 && s_nwhen < NWHEN) {
+        int at = cmd[0] == 'a';
         const char *rest = line;
         int w;
-        for (w = 0; w < 3 && *rest; w++) { while (*rest == ' ') rest++; while (*rest && *rest != ' ') rest++; }
+        for (w = 0; w < (at ? 2 : 3) && *rest; w++) { while (*rest == ' ') rest++; while (*rest && *rest != ' ') rest++; }
         while (*rest == ' ') rest++;
-        s_when[s_nwhen].addr = parse_addr(a);
-        s_when[s_nwhen].val = (uint8_t)strtoul(b, NULL, 16);
+        s_when[s_nwhen].addr = at ? 0 : parse_addr(a);
+        s_when[s_nwhen].val = at ? 0 : (uint8_t)strtoul(b, NULL, 16);
+        s_when[s_nwhen].at = at ? (uint32_t)atoi(a) : 0;
         snprintf(s_when[s_nwhen].line, sizeof s_when[0].line, "%s", rest);
         s_nwhen++;
         fprintf(stderr, "[LAB] f%u %s", s_frame, line);
@@ -100,6 +109,7 @@ static void run(char *line)
         if (what) mvc2_savestate_request(what, n >= 3 ? atoi(b) - 1 : -1);
         return;
     }
+    if (!strcmp(cmd, "touch") && n >= 2) { FILE *t = fopen(a, "wb"); if (t) { if (n >= 3) fputs(b, t); fclose(t); } return; }   /* a request file (MVC2_SHOT's, MVC2_GL_DRAWLOG's) on a set frame */
     if (!strcmp(cmd, "say")) { fprintf(stderr, "[LAB] f%u %s", s_frame, line + 4); return; }
     if (cmd[0] == 'w' && cmd[1] != 'f' && n >= 3) {
         put(parse_addr(a), (uint32_t)strtoul(b, NULL, 16), atoi(cmd + 1) / 8);
@@ -119,6 +129,16 @@ static void run(char *line)
     } else if (!strcmp(cmd, "dump") && n >= 2) {
         FILE *f = fopen(a, "wb");
         if (f) { dump_to(f); fclose(f); }
+    } else if (!strcmp(cmd, "mrec") && n >= 4) {
+        char p5[512] = "";
+        sscanf(line, "%*s %*s %*s %*s %511s", p5);
+        int k;
+        for (k = 0; k < NMREC - 1 && s_mrec[k]; k++) {}
+        if (s_mrec[k]) fclose(s_mrec[k]);
+        s_mrec[k] = fopen(p5, "wb");
+        s_mrec_left[k] = atoi(a);
+        s_mrec_addr[k] = (uint32_t)strtoul(b, NULL, 16);
+        s_mrec_len[k] = (uint32_t)strtoul(c, NULL, 16);
     } else if (!strcmp(cmd, "rec") && n >= 3) {
         if (s_rec) fclose(s_rec);
         s_rec = fopen(b, "wb");
@@ -127,12 +147,38 @@ static void run(char *line)
         int pd = atoi(a);
         if (pd < 0 || pd > 5) pd = 0;
         if (s_npress[pd] < NPRESS) s_press[pd][s_npress[pd]++] = (PadPress){ (uint32_t)strtoul(b, NULL, 16), atoi(c) };
+    } else if (!strcmp(cmd, "mstate") && n >= 3) {   /* mstate <slot> <state>: a MUGEN character into a state */
+        extern void mvc2_mugen_lab_state(int slot, int state);
+        mvc2_mugen_lab_state(atoi(a), atoi(b));
+    } else if (!strcmp(cmd, "massist") && n >= 2) {   /* massist <0-2 | -1>: DEBUG > MUGEN ASSIST REC */
+        extern void mvc2_mugen_assist_rec_set(int t);
+        mvc2_mugen_assist_rec_set(atoi(a));
     } else if (!strcmp(cmd, "random") && n >= 2) {
         extern void mvc2_random_teams_set(int on);
         mvc2_random_teams_set(atoi(a));
     } else if (!strcmp(cmd, "player") && n >= 4) {
         extern void mvc2_teams_set_fighter_player(int sd, int m, int player);
         mvc2_teams_set_fighter_player(atoi(a) - 1, atoi(b) - 1, atoi(c) - 1);
+    } else if (!strcmp(cmd, "hit") && n >= 4) {
+        /* hit <attacker slot> <victim slot> <attack index>: register a hit the game's way (sub_0009DBD0) */
+        extern __thread uint32_t g_eax, g_ecx, g_edx, g_esp, g_ebx, g_esi, g_edi;
+        extern void sub_0009DBD0(void);
+        uint32_t at = MVC2_FIGHTER_BASE + MVC2_FIGHTER_STRIDE * (uint32_t)atoi(a);
+        uint32_t vi = MVC2_FIGHTER_BASE + MVC2_FIGHTER_STRIDE * (uint32_t)atoi(b);
+        uint32_t se = g_eax, sc = g_ecx, sd = g_edx, sb = g_ebx, ss = g_esi, sdi = g_edi, sp = g_esp;
+        GP(at)[0x1B5] = (uint8_t)strtoul(c, NULL, 16);
+        GP(at)[0x1B0] = 0;
+        g_esi = at; g_ecx = vi; g_eax = 1;
+        g_esp -= 4; memcpy(GP(g_esp), &(uint32_t){ 0 }, 4);
+        sub_0009DBD0();
+        g_eax = se; g_ecx = sc; g_edx = sd; g_ebx = sb; g_esi = ss; g_edi = sdi; g_esp = sp;
+    } else if (!strcmp(cmd, "alloc") && n >= 2) {
+        extern uint32_t xbox_HeapAlloc(uint32_t size, uint32_t alignment);
+        uint32_t g = xbox_HeapAlloc((uint32_t)strtoul(a, NULL, 16), 16);
+        if (g) memset(GP(g), 0, strtoul(a, NULL, 16));
+        fprintf(stderr, "[LAB] alloc %08X\n", g);
+    } else if (!strcmp(cmd, "copy") && n >= 4) {
+        memmove(GP(parse_addr(b)), GP(parse_addr(a)), strtoul(c, NULL, 16));
     } else if (!strcmp(cmd, "mem") && n >= 4) {
         FILE *f = fopen(c, "wb");
         if (f) { fwrite(GP(parse_addr(a)), 1, strtoul(b, NULL, 16), f); fclose(f); }
@@ -181,7 +227,7 @@ void mvc2_lab_frame(void)
         }
     }
     for (i = 0; i < s_nwhen; i++)
-        if (*GP(s_when[i].addr) == s_when[i].val) {
+        if (s_when[i].at ? s_frame >= s_when[i].at : *GP(s_when[i].addr) == s_when[i].val) {
             char l[200];
             snprintf(l, sizeof l, "%s", s_when[i].line);
             memmove(&s_when[i], &s_when[i + 1], (size_t)(--s_nwhen - i) * sizeof s_when[0]);
@@ -197,6 +243,11 @@ void mvc2_lab_frame(void)
         }
     }
     mvc2_lab_pads();
+    for (i = 0; i < NMREC; i++) if (s_mrec[i]) {
+        fwrite(&s_frame, 4, 1, s_mrec[i]);
+        fwrite(GP(s_mrec_addr[i]), 1, s_mrec_len[i], s_mrec[i]);
+        if (--s_mrec_left[i] <= 0) { fclose(s_mrec[i]); s_mrec[i] = NULL; fprintf(stderr, "[LAB] f%u mrec done\n", s_frame); }
+    }
     if (s_rec) {
         fwrite(&s_frame, 4, 1, s_rec);
         dump_to(s_rec);

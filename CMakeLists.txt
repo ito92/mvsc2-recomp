@@ -94,6 +94,8 @@ file(GLOB RECOMP_GEN_SOURCES CONFIGURE_DEPENDS "src/recomp/gen/*.c")
 # Core game sources
 set(GAME_SOURCES
     src/main.c
+    src/mvc2_mugen.c src/mvc2_mugen_audio.c src/mugen/mugen_files.c src/mugen/mugen_expr.c src/mugen/mugen_load.c src/mugen/mugen_common.c
+    src/mugen/mugen_run.c
     src/recomp_manual.c
     src/gpu_backend.c
     src/mvc2_overlay.c
@@ -121,6 +123,7 @@ set(GAME_SOURCES
     src/mvc2_teams.c
     src/mvc2_lab.c
     src/mvc2_sim.c
+    src/mvc2_desperation.c
     src/mvc2_savestate.c
     src/mvc2_session.c
     src/mvc2_bot_moves.c
@@ -385,3 +388,21 @@ target_include_directories(${PROJECT_NAME} PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/g
 #     ENABLE_ICALL_TRACE=1
 #     VERBOSE_KERNEL_LOG=1
 # )
+
+# MUGEN characters (src/mugen): the runtime, and mugen_play / mugen_test, a viewer and a headless test of it.
+set(MUGEN_SOURCES src/mugen/mugen_files.c src/mugen/mugen_expr.c src/mugen/mugen_load.c src/mugen/mugen_common.c
+    src/mugen/mugen_run.c)
+if(NOT ANDROID)
+    add_executable(mugen_test tools/mugen_play/mugen_test.c ${MUGEN_SOURCES})
+    if(NOT MSVC)
+        target_link_libraries(mugen_test PRIVATE m)
+    endif()
+    find_package(SDL3 CONFIG QUIET)
+    if(SDL3_FOUND)
+        add_executable(mugen_play tools/mugen_play/mugen_play.c ${MUGEN_SOURCES})
+        target_link_libraries(mugen_play PRIVATE SDL3::SDL3)
+        if(NOT MSVC)
+            target_link_libraries(mugen_play PRIVATE m)
+        endif()
+    endif()
+endif()

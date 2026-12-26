@@ -86,23 +86,23 @@ static _Atomic int s_late, s_pace_reset;
 enum { ITEM_SCALE, ITEM_FSKIP, ITEM_TEAM1, ITEM_TEAM2, ITEM_CONTROLS, ITEM_FIGHTERS, ITEM_PASSIST, ITEM_PTAG, ITEM_INPUTS,
        ITEM_DEBUG, ITEM_RESUME, ITEM_P1, ITEM_P2, ITEM_P3, ITEM_P4, ITEM_UNLOCK, ITEM_GAMEDIR, ITEM_BACK,
        ITEM_F11, ITEM_F12, ITEM_F13, ITEM_F21, ITEM_F22, ITEM_F23, ITEM_TARGET, ITEM_QUIT, ITEM_VSH, ITEM_SIM,
-       ITEM_SSLOT, ITEM_SSAVE, ITEM_SLOAD, ITEM_SREPLAY, ITEM_RECORD, ITEM_P5, ITEM_P6, ITEM_RANDOM, ITEM_COUNT };
+       ITEM_SSLOT, ITEM_SSAVE, ITEM_SLOAD, ITEM_SREPLAY, ITEM_RECORD, ITEM_P5, ITEM_P6, ITEM_RANDOM, ITEM_MASSIST, ITEM_DESP, ITEM_COUNT };
 #define NPLAYERS 6                                /* the toolkit's player ports (xinput_device.c): 4 the game reads, 2 more */
 /* The player a PLAYER n line is for, 0-5, or -1. */
 static int player_item(int it) { return it >= ITEM_P1 && it <= ITEM_P4 ? it - ITEM_P1 : it == ITEM_P5 ? 4 : it == ITEM_P6 ? 5 : -1; }
 enum { PAGE_MAIN, PAGE_INPUTS, PAGE_DEBUG, PAGE_FIGHTERS };
 static const int k_page_main[] = { ITEM_SCALE, ITEM_FSKIP, ITEM_TARGET, ITEM_TEAM1, ITEM_TEAM2, ITEM_CONTROLS, ITEM_FIGHTERS,
-                                   ITEM_SIM, ITEM_PASSIST, ITEM_PTAG, ITEM_INPUTS, ITEM_DEBUG, ITEM_RESUME, ITEM_QUIT };
+                                   ITEM_SIM, ITEM_DESP, ITEM_PASSIST, ITEM_PTAG, ITEM_INPUTS, ITEM_DEBUG, ITEM_RESUME, ITEM_QUIT };
 static const int k_page_inputs[] = { ITEM_P1, ITEM_P2, ITEM_P3, ITEM_P4, ITEM_P5, ITEM_P6, ITEM_BACK };
 static const int k_page_fighters[] = { ITEM_F11, ITEM_F12, ITEM_F13, ITEM_F21, ITEM_F22, ITEM_F23, ITEM_BACK };
 #ifdef __ANDROID__
 static const int k_page_debug[] = { ITEM_UNLOCK, ITEM_RANDOM, ITEM_VSH, ITEM_SSLOT, ITEM_SSAVE, ITEM_SLOAD, ITEM_SREPLAY,
-                                     ITEM_RECORD, ITEM_GAMEDIR, ITEM_BACK };
+                                     ITEM_RECORD, ITEM_MASSIST, ITEM_GAMEDIR, ITEM_BACK };
 #elif defined(__APPLE__)
 static const int k_page_debug[] = { ITEM_UNLOCK, ITEM_RANDOM, ITEM_VSH, ITEM_SSLOT, ITEM_SSAVE, ITEM_SLOAD, ITEM_SREPLAY,
-                                     ITEM_RECORD, ITEM_BACK };
+                                     ITEM_RECORD, ITEM_MASSIST, ITEM_BACK };
 #else
-static const int k_page_debug[] = { ITEM_UNLOCK, ITEM_RANDOM, ITEM_BACK };
+static const int k_page_debug[] = { ITEM_UNLOCK, ITEM_RANDOM, ITEM_MASSIST, ITEM_BACK };
 #endif
 static int s_gamedir_forgotten;
 static int s_record = 1;                      /* record_sessions= (mvc2_session.c reads it at the start) */
@@ -149,10 +149,15 @@ extern void mvc2_unlocks_live(int on);
  * keyboard player 1), 0 nobody, 1 the keyboard (and the touch buttons, which are keys), 2-7 controller 1-6 in the
  * order listed. Players 5 and 6 are read by mvc2_teams.c: the game has four controllers. */
 extern volatile int xbox_input_assign[NPLAYERS];
+extern int  mvc2_mugen_assist_rec(void);    /* mvc2_mugen.c: DEBUG > MUGEN ASSIST REC, the armed type (-1 none) */
+extern void mvc2_mugen_assist_rec_set(int t);
+extern const char *mvc2_mugen_assist_rec_info(int t);
 extern int  mvc2_random_teams(void);        /* mvc2_bot.c: DEBUG > RANDOM CHARACTERS */
 extern void mvc2_random_teams_set(int on);
 int  mvc2_sim_on(void);           /* mvc2_sim.c */
 void mvc2_sim_set(int on);
+void mvc2_desperation_set(int on);
+int mvc2_desperation_setting(void), mvc2_desperation_on(void);
 extern int xbox_InputBindPad(int port, SDL_JoystickID id);
 extern void xbox_InputSetBinding(int port, const char *identity);
 extern void xbox_InputGetBinding(int port, char *out, size_t n);
@@ -213,6 +218,7 @@ static void save_settings(void)
                 mvc2_teams_fighter_player(0, 2), mvc2_teams_fighter_player(1, 0), mvc2_teams_fighter_player(1, 1),
                 mvc2_teams_fighter_player(1, 2));
         fprintf(f, "simultaneous=%d\n", mvc2_sim_setting());
+        fprintf(f, "desperation=%d\n", mvc2_desperation_setting());
         fprintf(f, "record_sessions=%d\n", s_record);
         fprintf(f, "partner_assist=%s\npartner_tag=%s\n", mvc2_teams_button_name(mvc2_teams_partner_button(0)),
                 mvc2_teams_button_name(mvc2_teams_partner_button(1)));
@@ -244,6 +250,7 @@ static void load_settings(void)
         else if (!strncmp(line, "pad_per_fighter=", 16)) pf = atoi(line + 16);
         else if (!strncmp(line, "record_sessions=", 16)) s_record = atoi(line + 16) != 0;   /* read by mvc2_session.c */
         else if (!strncmp(line, "simultaneous=", 13)) mvc2_sim_set(atoi(line + 13) != 0);   /* MVC2_SIM overrides (mvc2_sim.c) */
+        else if (!strncmp(line, "desperation=", 12)) mvc2_desperation_set(atoi(line + 12) != 0);   /* MVC2_DESPERATION overrides */
         else if (!strncmp(line, "fighter_players=", 16)) {
             char *q = line + 16;
             int i;
@@ -282,6 +289,14 @@ static void load_settings(void)
     }
     if ((e = getenv("MVC2_TARGET_FPS")) != NULL && valid_target(atoi(e))) s_target_fps = atoi(e);
     if ((e = getenv("MVC2_GPU_VSH")) != NULL) s_gpu_vsh = e[0] != '0';
+    if ((e = getenv("MVC2_INPUTS")) != NULL)   /* tests: "1,1,-1": players 1-6's inputs as input1= etc. (not saved) */
+        for (int i = 0; i < NPLAYERS && *e; ++i) {
+            int v = atoi(e);
+            xbox_input_assign[i] = v >= -1 && v <= 1 + NPLAYERS ? v : -1;
+            e = strchr(e, ',');
+            if (!e) break;
+            e++;
+        }
 }
 
 /* ---- offline game clock (game thread) ------------------------------------------------------------------------------ */
@@ -435,6 +450,7 @@ static void change(int dir)
         mvc2_teams_set_size(t[0], t[1]);
     } else if (it == ITEM_CONTROLS) mvc2_teams_set_per_fighter(!mvc2_teams_per_fighter());
     else if (it == ITEM_SIM) mvc2_sim_set(!mvc2_sim_on());
+    else if (it == ITEM_DESP) mvc2_desperation_set(!mvc2_desperation_setting());
     else if (it == ITEM_SSLOT) mvc2_savestate_set_slot(mvc2_savestate_slot() + dir);
     else if (it == ITEM_RECORD) s_record = !s_record;
     else if (it == ITEM_PASSIST || it == ITEM_PTAG) {
@@ -452,6 +468,7 @@ static void change(int dir)
         mvc2_teams_set_fighter_player(k / 3, k % 3, (v + 1 + dir + NPLAYERS + 1) % (NPLAYERS + 1) - 1);
     } else if (it == ITEM_UNLOCK) mvc2_unlocks_live(!mvc2_unlocks_active());
     else if (it == ITEM_RANDOM) mvc2_random_teams_set(!mvc2_random_teams());
+    else if (it == ITEM_MASSIST) mvc2_mugen_assist_rec_set((mvc2_mugen_assist_rec() + 1 + dir + 4) % 4 - 1);
     else if (it == ITEM_VSH) s_gpu_vsh = !s_gpu_vsh;
     else if (it == ITEM_GAMEDIR && !s_gamedir_forgotten) forget_game_folder();
 }
@@ -732,7 +749,7 @@ static const char *item_label(int it)
         "GAME FOLDER", "BACK", "TEAM 1 FIGHTER 1", "TEAM 1 FIGHTER 2", "TEAM 1 FIGHTER 3", "TEAM 2 FIGHTER 1",
         "TEAM 2 FIGHTER 2", "TEAM 2 FIGHTER 3", "TARGET FPS", "QUIT GAME", "VERTEX SHADERS", "SIMULTANEOUS",
         "STATE SLOT", "SAVE STATE", "LOAD STATE", "REPLAY INPUTS", "RECORD SESSIONS", "PLAYER 5", "PLAYER 6",
-        "RANDOM CHARACTERS" };
+        "RANDOM CHARACTERS", "MUGEN ASSIST REC", "DESPERATION" };
     return l[it];
 }
 
@@ -748,6 +765,7 @@ static const char *item_hint(int it)
     case ITEM_F11: case ITEM_F12: case ITEM_F13: case ITEM_F21: case ITEM_F22: case ITEM_F23:
         return "AUTO: PLAYERS IN ORDER, TEAM 1 FIRST (FIGHTER = PICK ORDER).";
     case ITEM_SIM: return "WHOLE TEAM ON SCREEN. PARTNERS NEED 1 PER FIGHTER PLAYERS.";
+    case ITEM_DESP: return "FEWER STANDING: +50% DAMAGE PER MISSING FIGHTER, SHARED. OFF IN NETPLAY.";
     case ITEM_SSLOT: return "KEYBOARD: F5 SAVE, F6 SLOT, F7 LOAD, F8 REPLAY.";
     case ITEM_SSAVE: return "IN A FIGHT. RECORDS ALL PADS FROM HERE ON.";
     case ITEM_SLOAD: return "BACK TO THE SAVED MOMENT. PADS LIVE.";
@@ -761,6 +779,7 @@ static const char *item_hint(int it)
         return s_bind_port >= 0 ? "PRESS A BUTTON ON THE GAMEPAD. BACK CANCELS." : "A/ENTER: BIND GAMEPAD. LEFT/RIGHT: CHOOSE INPUT.";
     case ITEM_UNLOCK: return "EVERY CHARACTER, COLOR, STAGE AND ARTWORK. YOUR SAVE KEEPS ITS OWN.";
     case ITEM_RANDOM: return "EACH MATCH: RANDOM TEAMS. ANY PICK GIVES THE DRAWN ONE. OFFLINE.";
+    case ITEM_MASSIST: return mvc2_mugen_assist_rec() < 0 ? "PICK A TYPE, THEN DO THE MUGEN POINT'S MOVE (TRAINING)." : "RESUME AND DO THE MOVE: IT BECOMES THAT ASSIST TYPE.";
     case ITEM_GAMEDIR: return "PICK THE FOLDER WITH DEFAULT.XBE AGAIN, AT THE NEXT START.";
     case ITEM_BACK: return "BACK TO THE MAIN PAGE.";
     case ITEM_QUIT: return "CLOSE THE GAME AND SAVE MENU SETTINGS.";
@@ -799,6 +818,7 @@ static void item_value(int it, char *buf, size_t n)
     } else if (it == ITEM_TEAM1 || it == ITEM_TEAM2) snprintf(buf, n, "%d", t[it - ITEM_TEAM1]);
     else if (it == ITEM_CONTROLS) snprintf(buf, n, "%s", mvc2_teams_per_fighter() ? "1 PER FIGHTER" : "1 PER TEAM");
     else if (it == ITEM_SIM) snprintf(buf, n, "%s", mvc2_sim_on() ? "ON" : "OFF");
+    else if (it == ITEM_DESP) snprintf(buf, n, "%s", mvc2_desperation_on() ? "ON" : "OFF");
     else if (it == ITEM_SSLOT) snprintf(buf, n, "%d%s", mvc2_savestate_slot() + 1, mvc2_savestate_used(mvc2_savestate_slot()) ? "" : " (EMPTY)");
     else if (it >= ITEM_SSAVE && it <= ITEM_SREPLAY) snprintf(buf, n, "A");
     else if (it == ITEM_RECORD) snprintf(buf, n, "%s", s_record ? "ON" : "OFF");
@@ -825,6 +845,11 @@ static void item_value(int it, char *buf, size_t n)
         else snprintf(buf, n, "GAMEPAD %d", a - 1);
     } else if (it == ITEM_UNLOCK) snprintf(buf, n, "%s", mvc2_unlocks_active() ? "ON" : "OFF");
     else if (it == ITEM_RANDOM) snprintf(buf, n, "%s", mvc2_net_session() ? "OFF (NETPLAY)" : mvc2_random_teams() ? "ON" : "OFF");
+    else if (it == ITEM_MASSIST) {
+        int t = mvc2_mugen_assist_rec();
+        if (t < 0) snprintf(buf, n, "OFF");
+        else snprintf(buf, n, "%s (NOW %s)", t == 0 ? "ALPHA" : t == 1 ? "BETA" : "GAMMA", mvc2_mugen_assist_rec_info(t));
+    }
     else if (it == ITEM_VSH) snprintf(buf, n, "%s", s_gpu_vsh ? "GPU" : "CPU");
     else if (it == ITEM_GAMEDIR) snprintf(buf, n, "%s", s_gamedir_forgotten ? "ASKS NEXT START" : "CHANGE");
 }
@@ -956,10 +981,37 @@ static void menu_script(uint32_t now)
     }
 }
 
+#if defined(__APPLE__)
+#include <SDL_syswm.h>
+#include <objc/message.h>
+#include <objc/runtime.h>
+/* MVC2_WINDOW_HIDE=1 (test runs beside other work): the window, still drawn into, made invisible: fully transparent,
+ * letting the mouse through, behind every other window. Screenshots (MVC2_SHOT) still work. */
+static void window_hide(SDL_Window *win)
+{
+    typedef void (*msg_void_double)(id, SEL, double);
+    typedef void (*msg_void_bool)(id, SEL, BOOL);
+    typedef void (*msg_void_id)(id, SEL, id);
+    SDL_SysWMinfo info;
+    SDL_VERSION(&info.version);
+    if (!SDL_GetWindowWMInfo(win, &info) || info.subsystem != SDL_SYSWM_COCOA || !info.info.cocoa.window) return;
+    ((msg_void_double)objc_msgSend)((id)info.info.cocoa.window, sel_registerName("setAlphaValue:"), 0.0);
+    ((msg_void_bool)objc_msgSend)((id)info.info.cocoa.window, sel_registerName("setIgnoresMouseEvents:"), YES);
+    ((msg_void_id)objc_msgSend)((id)info.info.cocoa.window, sel_registerName("orderBack:"), (id)0);
+}
+#endif
+
 /* Every pass of the window's loop; ren is NULL on a pass that does not draw. Nonzero while the menu is up. */
 static int overlay_hook(SDL_Renderer *ren, SDL_Window *win)
 {
     uint32_t now = SDL_GetTicks();
+#if defined(__APPLE__)
+    {
+        static int hidden;
+        const char *h;
+        if (!hidden && win && (h = getenv("MVC2_WINDOW_HIDE")) != NULL && h[0] == '1') { hidden = 1; window_hide(win); }
+    }
+#endif
     (void)win;
     menu_script(now);
     if (!s_open && s_start_held && now - s_start_t >= HOLD_MS) open_menu();

@@ -603,6 +603,8 @@ void mvc2_teams_pad_hook(void)
     env_once();
     mvc2_teams_extra_read();   /* players 5 and 6, before the lab's presses */
     mvc2_lab_frame();
+    { extern void mvc2_mugen_frame(void); mvc2_mugen_frame(); }
+    { extern void mvc2_unlocks_frame(void); mvc2_unlocks_frame(); }
     {   /* debug savestates and session recordings (mvc2_savestate.c), offline: the pads as the game got them, with
          * the lab's presses */
         extern int mvc2_net_offline(void);

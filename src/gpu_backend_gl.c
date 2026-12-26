@@ -491,6 +491,33 @@ static GLuint upload(TexEnt *e, const Nv2aTexture *t)
     return e->tex;
 }
 
+/* A MUGEN character's picture in place of a guest texture (mvc2_mugen_tex_override), cached by its key */
+int mvc2_mugen_tex_override(uint32_t offset, uint32_t w, uint32_t h, const uint8_t **rgba, uint64_t *key);
+static GLuint override_tex(const uint8_t *rgba, uint32_t w, uint32_t h, uint64_t key)
+{
+    static struct { uint64_t key; GLuint tex; } c[8];
+    static int next;
+    uint8_t *buf;
+    uint32_t i;
+    int k;
+    for (k = 0; k < 8; k++) if (c[k].tex && c[k].key == key) return c[k].tex;
+    if (!(buf = (uint8_t *)malloc((size_t)w * h * 4))) return s_white;
+    for (i = 0; i < w * h; i++) {
+        buf[i * 4 + (MVC2_GL_SWAP_RB ? 2 : 0)] = rgba[i * 4]; buf[i * 4 + 1] = rgba[i * 4 + 1];
+        buf[i * 4 + (MVC2_GL_SWAP_RB ? 0 : 2)] = rgba[i * 4 + 2]; buf[i * 4 + 3] = rgba[i * 4 + 3];
+    }
+    k = next++ & 7;
+    flush_draws();
+    if (c[k].tex) glDeleteTextures(1, &c[k].tex);
+    glGenTextures(1, &c[k].tex);
+    glBindTexture(GL_TEXTURE_2D, c[k].tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)w, (GLsizei)h, 0, GL_RGBA, GL_UNSIGNED_BYTE, buf);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+    free(buf);
+    c[k].key = key;
+    return c[k].tex;
+}
+
 static GLuint get_tex(const Nv2aTexture *t)
 {
     const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
@@ -500,6 +527,10 @@ static GLuint get_tex(const Nv2aTexture *t)
     TexEnt *e = NULL;
 
     if (!tex_ok(t)) return s_white;
+    {   /* a MUGEN character's picture instead (a portrait the stand-in's art is in) */
+        const uint8_t *ov; uint64_t ok;
+        if (mvc2_mugen_tex_override(t->offset, t->width, t->height, &ov, &ok)) { s_noalpha = 0; return override_tex(ov, t->width, t->height, ok); }
+    }
     s_noalpha = (t->color == 0x1E || t->color == 0x1F || t->color == 0x07) ? 1 : 0;
     /* A surface the game drew into: the live texture. */
     for (i = 0; i < MAX_RT; i++)
@@ -1087,6 +1118,183 @@ static void flush_program_draws(void)
     st_draws++;
 }
 
+FILE *mvc2_gl_drawlog;
+
+/* Palettes whose draws are skipped: a fighter that a MUGEN character stands in for (mvc2_mugen.c) is not drawn, the
+ * MUGEN sprites are. Set by the game thread between frames; read here. */
+static volatile uint32_t s_hide_pal[8];
+static uint32_t s_mugen_pal[64];   /* the MUGEN stand-ins' palettes (mvc2_mugen.c), at each flip */
+static int s_nmugen_pal;
+static volatile int s_nhide;
+void mvc2_gl_hide_palettes(const uint32_t *pal, int n)
+{
+    int i;
+    if (n > 8) n = 8;
+    for (i = 0; i < n; i++) s_hide_pal[i] = pal[i];
+    s_nhide = n;
+}
+static int pal_hidden(const Nv2aTexture *t)
+{
+    int i;
+    if (!t || !t->palette || t->color != 0x0B) return 0;   /* paletted (I8) only: others keep a stale palette (a full-screen copy) */
+    for (i = 0; i < s_nhide; i++) if (s_hide_pal[i] == t->palette) return 1;
+    for (i = 0; i < s_nmugen_pal; i++) if (s_mugen_pal[i] == t->palette) return 2;
+    return 0;
+}
+
+/* ---- MUGEN characters' sprites (mvc2_mugen.c) ------------------------------------------------------------------------
+ * Drawn where their hidden stand-in's first sprite would have gone (layer 0), so the game's later drawing (sparks, the
+ * life bars) stays on top; and on the finished frame at the flip (layer 1, and layer 0 when no stand-in was drawn). */
+#include "mvc2_mugen.h"
+static GLuint s_mprog, s_mvao, s_mvbo;
+static GLint u_msurf;
+typedef struct { uint64_t key; GLuint tex; uint32_t used; } MTex;
+#define NMTEX 192
+static MTex s_mtex[NMTEX];
+static int s_mugen_drawn;
+static Mvc2MugenQuad s_mq[160];
+
+static const char *k_mvs =
+    GLSL_HDR
+    "layout(location = 0) in vec2 a_pos; layout(location = 1) in vec2 a_uv;\n"
+    "uniform vec2 u_surf; out vec2 v_uv;\n"
+    "void main() { gl_Position = vec4(a_pos.x / u_surf.x * 2.0 - 1.0, a_pos.y / u_surf.y * 2.0 - 1.0, 0.0, 1.0); v_uv = a_uv; }\n";
+static const char *k_mfs =
+    GLSL_HDR
+    "uniform sampler2D u_tex; in vec2 v_uv; layout(location = 0) out vec4 o_col;\n"
+    "void main() { vec4 c = texture(u_tex, v_uv); if (c.a < 0.5) discard; o_col = c; }\n";
+
+static int mugen_gl_init(void)
+{
+    GLuint vs, fs;
+    GLint ok = 0;
+    if (s_mprog) return 1;
+    vs = compile(GL_VERTEX_SHADER, k_mvs); fs = compile(GL_FRAGMENT_SHADER, k_mfs);
+    if (!vs || !fs) return 0;
+    s_mprog = glCreateProgram();
+    glAttachShader(s_mprog, vs); glAttachShader(s_mprog, fs);
+    glLinkProgram(s_mprog);
+    glDeleteShader(vs); glDeleteShader(fs);
+    glGetProgramiv(s_mprog, GL_LINK_STATUS, &ok);
+    if (!ok) { glDeleteProgram(s_mprog); s_mprog = 0; return 0; }
+    u_msurf = glGetUniformLocation(s_mprog, "u_surf");
+    glUseProgram(s_mprog);
+    glUniform1i(glGetUniformLocation(s_mprog, "u_tex"), 0);
+    glGenVertexArrays(1, &s_mvao);
+    glBindVertexArray(s_mvao);
+    glGenBuffers(1, &s_mvbo);
+    glBindBuffer(GL_ARRAY_BUFFER, s_mvbo);
+    glBufferData(GL_ARRAY_BUFFER, 6 * 4 * sizeof(float), NULL, GL_STREAM_DRAW);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), (void *)0);
+    glEnableVertexAttribArray(1);
+    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), (void *)(2 * sizeof(float)));
+    glBindVertexArray(s_vao);
+    return 1;
+}
+
+static GLuint mugen_tex(const Mvc2MugenQuad *q)
+{
+    int i, lru = 0;
+    uint8_t *rgba;
+    for (i = 0; i < NMTEX; i++)
+        if (s_mtex[i].tex && s_mtex[i].key == q->key) { s_mtex[i].used = s_frame; return s_mtex[i].tex; }
+    for (i = 1; i < NMTEX; i++) if (s_mtex[i].used < s_mtex[lru].used) lru = i;
+    if (!(rgba = (uint8_t *)malloc((size_t)q->w * q->h * 4))) return 0;
+    for (i = 0; i < q->w * q->h; i++) {
+        uint8_t ix = q->px[i];
+        const uint8_t *c = q->pal + ix * 3;
+        rgba[i * 4 + (MVC2_GL_SWAP_RB ? 2 : 0)] = c[0]; rgba[i * 4 + 1] = c[1]; rgba[i * 4 + (MVC2_GL_SWAP_RB ? 0 : 2)] = c[2];
+        rgba[i * 4 + 3] = ix ? 255 : 0;
+    }
+    if (!s_mtex[lru].tex) glGenTextures(1, &s_mtex[lru].tex);
+    glBindTexture(GL_TEXTURE_2D, s_mtex[lru].tex);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, q->w, q->h, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    free(rgba);
+    s_mtex[lru].key = q->key; s_mtex[lru].used = s_frame;
+    return s_mtex[lru].tex;
+}
+
+/* layer's quads into rt, a surface of sw x sh guest pixels */
+static void mugen_draw(int layer, Rt *rt, float sw, float sh)
+{
+    int n = mvc2_mugen_quads(layer, s_mq, 160), i;
+    if (!n || !rt || !rt->tex || !mugen_gl_init()) return;
+    bind_target(rt, NULL);
+    glUseProgram(s_mprog);
+    glUniform2f(u_msurf, sw, sh);
+    glBindVertexArray(s_mvao);
+    glBindBuffer(GL_ARRAY_BUFFER, s_mvbo);
+    glActiveTexture(GL_TEXTURE0);
+    glBindSampler(0, 0);
+    glDisable(GL_DEPTH_TEST); glDisable(GL_STENCIL_TEST);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glEnable(GL_BLEND);
+    if (layer == 0) {   /* a SuperPause: what is under the MUGEN character darkened */
+        extern int mvc2_mugen_darken(void);
+        int dk = mvc2_mugen_darken();
+        static GLuint black;
+        if (dk > 0) {
+            static const float full[24] = { 0, 0, 0, 0,  1e5f, 0, 1, 0,  1e5f, 1e5f, 1, 1,  0, 0, 0, 0,  1e5f, 1e5f, 1, 1,  0, 1e5f, 0, 1 };
+            if (!black) {
+                static const uint8_t px[4] = { 0, 0, 0, 255 };
+                glGenTextures(1, &black);
+                glBindTexture(GL_TEXTURE_2D, black);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+            }
+            glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof full, full);
+            glBindTexture(GL_TEXTURE_2D, black);
+            glBlendEquation(GL_FUNC_ADD);
+            glBlendColor(0, 0, 0, 1.0f - dk / 255.0f);
+            glBlendFunc(GL_ZERO, GL_CONSTANT_ALPHA);
+            glDrawArrays(GL_TRIANGLES, 0, 6);
+        }
+    }
+    for (i = 0; i < n; i++) {
+        const Mvc2MugenQuad *q = &s_mq[i];
+        static const int ord[6] = { 0, 1, 2, 0, 2, 3 };
+        static const float uu[4] = { 0, 1, 1, 0 }, vv[4] = { 0, 0, 1, 1 };
+        float v[24];
+        int k;
+        GLuint t = mugen_tex(q);
+        if (!t) continue;
+        for (k = 0; k < 6; k++) { v[k * 4] = q->x[ord[k]]; v[k * 4 + 1] = q->y[ord[k]]; v[k * 4 + 2] = uu[ord[k]]; v[k * 4 + 3] = vv[ord[k]]; }
+        glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof v, v);
+        glBindTexture(GL_TEXTURE_2D, t);
+        if (q->trans == 1) { glBlendEquation(GL_FUNC_ADD); glBlendFunc(GL_ONE, GL_ONE); }
+        else if (q->trans == 2) { glBlendEquation(GL_FUNC_REVERSE_SUBTRACT); glBlendFunc(GL_ONE, GL_ONE); }
+        else if (q->trans == 3) {
+            float a = q->alpha_src / 256.0f, d = q->alpha_dst / 256.0f;
+            glBlendEquation(GL_FUNC_ADD);
+            glBlendColor(a, a, a, d);
+            glBlendFunc(GL_CONSTANT_COLOR, GL_CONSTANT_ALPHA);
+        } else { glBlendEquation(GL_FUNC_ADD); glBlendFunc(GL_ONE, GL_ZERO); }
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+    }
+    glBlendEquation(GL_FUNC_ADD);
+    glBindVertexArray(s_vao);
+    glBindBuffer(GL_ARRAY_BUFFER, s_vbo);
+    rt->dirty = 1;
+    s_applied_ok = 0;
+}
+
+/* a stand-in's sprite: the MUGEN character instead, the first time in a frame */
+static void mugen_at_standin(const Nv2aSurface *s)
+{
+    if (s_mugen_drawn) return;
+    s_mugen_drawn = 1;
+    flush_draws();
+    mugen_draw(0, get_rt(s), (float)s->width, (float)s->height);
+}
+
 static int gl_draw_program(const Nv2aSurface *s, const Nv2aProgramBatch *b)
 {
     GlVshProgram *p;
@@ -1095,6 +1303,47 @@ static int gl_draw_program(const Nv2aSurface *s, const Nv2aProgramBatch *b)
     size_t bytes = (size_t)b->count * stride;
     double t0 = now_ms();
     int row;
+    if (mvc2_gl_drawlog) {
+        float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
+        uint32_t vi, st = b->input_count * 4;
+        for (vi = 0; vi < b->count && st; vi++) {
+            const float *v = b->vertices + (size_t)vi * st;
+            if (v[0] < x0) x0 = v[0]; if (v[0] > x1) x1 = v[0]; if (v[1] < y0) y0 = v[1]; if (v[1] > y1) y1 = v[1];
+        }
+        fprintf(mvc2_gl_drawlog, "prog n%u tex %08X %ux%u fmt %02X pal %08X in %.1f,%.1f-%.1f,%.1f\n", b->count,
+                b->texture ? b->texture->offset : 0, b->texture ? b->texture->width : 0, b->texture ? b->texture->height : 0,
+                b->texture ? b->texture->color : 0, b->texture ? b->texture->palette : 0, x0, y0, x1, y1);
+        if (getenv("MVC2_GL_DRAWLOG_ATTR")) {   /* each input's range, component by component */
+            uint32_t a, c;
+            for (a = 1; a < b->input_count && a < 8; a++) {
+                fprintf(mvc2_gl_drawlog, "   in%u", a);
+                for (c = 0; c < 4; c++) {
+                    float lo = 1e9f, hi = -1e9f;
+                    for (vi = 0; vi < b->count; vi++) { float f = b->vertices[(size_t)vi * st + a * 4 + c]; if (f < lo) lo = f; if (f > hi) hi = f; }
+                    fprintf(mvc2_gl_drawlog, " %.3f..%.3f", lo, hi);
+                }
+                fprintf(mvc2_gl_drawlog, "\n");
+            }
+        }
+    }
+    if (b->texture && b->texture->offset == MVC2_MUGEN_GRID_TEX && b->count && b->input_count >= 3) {
+        /* a select grid cell: its screen box, from the program run here on its vertices (the interpreter's state is this
+         * draw's), and its tile, from its first texture coordinate (input 2) */
+        float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
+        uint32_t vi, st = b->input_count * 4, a;
+        for (vi = 0; vi < b->count && vi < 6; vi++) {
+            float in[NV2A_VSH_INPUTS][4] = {{0}};
+            const float *src = b->vertices + (size_t)vi * st;
+            Nv2aVshOutput o;
+            for (a = 0; a < NV2A_VSH_INPUTS; a++)
+                if (b->program->input_mask & (1u << a)) { memcpy(in[a], src, 4 * sizeof(float)); src += 4; }
+            if (!nv2a_vsh_run((const float (*)[4])in, &o)) break;
+            if (o.pos[0] < x0) x0 = o.pos[0]; if (o.pos[0] > x1) x1 = o.pos[0];
+            if (o.pos[1] < y0) y0 = o.pos[1]; if (o.pos[1] > y1) y1 = o.pos[1];
+        }
+        if (vi) mvc2_mugen_grid_cell((int)(b->vertices[8] * 8.0f), (int)(b->vertices[9] * 8.0f), x0, y0, x1, y1);
+    }
+    if ((row = pal_hidden(b->texture)) != 0) { if (row == 2 && gl_ready()) mugen_at_standin(s); return 1; }
     if (!gl_ready() || !bytes || bytes > VB_BYTES) { ++st_vsh_fallbacks; return 0; }
     if (!s_vsh_stage && !(s_vsh_stage = (uint8_t *)malloc(VB_BYTES))) { ++st_vsh_fallbacks; return 0; }
     p = vsh_program(b);
@@ -1196,6 +1445,28 @@ static void gl_draw(const Nv2aSurface *s, const Nv2aBatch *b)
     double t0 = now_ms();
 
     if (!gl_ready() || !b->count) return;
+    {   /* MVC2_GL_DRAWLOG=<path>: when <path>.req exists, one frame's draws (texture, palette, box) go to <path> */
+        extern FILE *mvc2_gl_drawlog;
+        if (mvc2_gl_drawlog) {
+            float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
+            for (i = 0; i < b->count; i++) {
+                const Nv2aVertex *v = &b->vertices[i];
+                if (v->x < x0) x0 = v->x; if (v->x > x1) x1 = v->x; if (v->y < y0) y0 = v->y; if (v->y > y1) y1 = v->y;
+            }
+            fprintf(mvc2_gl_drawlog, "draw n%u tex %08X %ux%u fmt %02X pal %08X box %.0f,%.0f-%.0f,%.0f z %.3f\n", b->count,
+                    b->texture ? b->texture->offset : 0, b->texture ? b->texture->width : 0, b->texture ? b->texture->height : 0,
+                    b->texture ? b->texture->color : 0, b->texture ? b->texture->palette : 0, x0, y0, x1, y1, b->vertices[0].z);
+        }
+    }
+    if (b->texture && b->texture->offset == MVC2_MUGEN_GRID_TEX) {   /* a select grid cell: its tile and box */
+        float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
+        for (i = 0; i < b->count; i++) {
+            const Nv2aVertex *v = &b->vertices[i];
+            if (v->x < x0) x0 = v->x; if (v->x > x1) x1 = v->x; if (v->y < y0) y0 = v->y; if (v->y > y1) y1 = v->y;
+        }
+        mvc2_mugen_grid_cell((int)(b->vertices[0].u / 64.0f), (int)(b->vertices[0].v / 64.0f), x0, y0, x1, y1);
+    }
+    { int h = pal_hidden(b->texture); if (h) { if (h == 2 && gl_ready()) mugen_at_standin(s); return; } }
     if (s_vsh_count) flush_draws();
     if (b->count > STAGE_VERTS) return;
     if (!s_stage && !(s_stage = (Nv2aVertex *)malloc(VB_BYTES))) return;
@@ -1375,6 +1646,36 @@ static void gl_flip(void)
         fprintf(stderr, "[GPUGL] render resolution %u%%\n", s_pct);
     }
     s_frame++; s_tick++;
+    {   /* MVC2_GL_DRAWLOG (see gl_draw) */
+        extern FILE *mvc2_gl_drawlog;
+        static const char *path; static int checked;
+        char req[512];
+        FILE *rf;
+        if (!checked) { checked = 1; path = getenv("MVC2_GL_DRAWLOG"); }
+        if (mvc2_gl_drawlog) { fclose(mvc2_gl_drawlog); mvc2_gl_drawlog = NULL; }
+        {   /* MVC2_GL_HIDEPAL=<file>: hex palette addresses to hide, read again whenever the file changes (tests) */
+            static const char *hp; static int hc; static long last;
+            FILE *hf;
+            if (!hc) { hc = 1; hp = getenv("MVC2_GL_HIDEPAL"); }
+            if (hp && (hf = fopen(hp, "rb")) != NULL) {
+                uint32_t v[8]; int n = 0; long sz;
+                fseek(hf, 0, SEEK_END); sz = ftell(hf); fseek(hf, 0, SEEK_SET);
+                if (sz != last) { while (n < 8 && fscanf(hf, "%x", &v[n]) == 1) n++; mvc2_gl_hide_palettes(v, n); last = sz; }
+                fclose(hf);
+            }
+        }
+        if (path) {
+            snprintf(req, sizeof req, "%s.req", path);
+            if ((rf = fopen(req, "rb")) != NULL) { fclose(rf); remove(req); mvc2_gl_drawlog = fopen(path, "w"); }
+        }
+    }
+    for (i = 0; i < MAX_RT; i++)   /* MUGEN characters (mvc2_mugen.c) */
+        if (s_rt[i].tex && s_rt[i].va == g_nv2a_flip_va && s_rt[i].bpp == 4) {
+            mugen_draw(1, &s_rt[i], (float)s_rt[i].w, (float)s_rt[i].h);
+            break;
+        }
+    s_mugen_drawn = 0;
+    s_nmugen_pal = mvc2_mugen_hidden_palettes(s_mugen_pal, 64);
     for (i = 0; i < MAX_RT; i++)
         if (s_rt[i].tex && s_rt[i].dirty && (readback_all() || s_rt[i].va == g_nv2a_flip_va)) {
             if (s_rt[i].va == g_nv2a_flip_va && readback_async(&s_rt[i])) { st_rbs++; continue; }
@@ -1388,6 +1689,9 @@ static void gl_flip(void)
             snprintf(req, sizeof req, "%s.req", shot);
             FILE *rf = fopen(req, "rb");
             if (rf) {
+                char tag[64] = "";   /* the request's text, if any: added to the name (several shots, tests) */
+                if (!fgets(tag, sizeof tag, rf)) tag[0] = 0;
+                tag[strcspn(tag, "\r\n/\\")] = 0;
                 fclose(rf);
                 for (i = 0; i < MAX_RT; i++)
                     if (s_rt[i].tex && s_rt[i].va == g_nv2a_flip_va && s_rt[i].bpp == 4) {
@@ -1395,7 +1699,7 @@ static void gl_flip(void)
                         FILE *f;
                         uint32_t x, y;
                         if (s_rt[i].dirty) readback(&s_rt[i]);   /* never over memory the game has since reused */
-                        snprintf(out, sizeof out, "%s.ppm", shot);
+                        snprintf(out, sizeof out, "%s%s.ppm", shot, tag);
                         if ((f = fopen(out, "wb")) != NULL) {
                             fprintf(f, "P6\n%u %u\n255\n", s_rt[i].w, s_rt[i].h);
                             for (y = 0; y < s_rt[i].h; y++)
