@@ -2,7 +2,7 @@
  * mvc2_mugen.c -- MUGEN characters in MvC2: the MUGEN runtime (src/mugen) plays a character in a fight in place of a
  * stand-in fighter the game runs as usual everywhere else.
  *
- * The characters: the first .def of each folder in data/mugen/chars beside the game (Android: in its data folder;
+ * The characters: the first .def of each folder in data/mugen/chars beside the game (Android: there, else in its data folder;
  * MVC2_MUGEN_DIR: another folder). The first one
  * gets a cell on the character select grid, the empty corner at row 6, column 0, offline only.
  *
@@ -702,7 +702,12 @@ static void load_all(void)
     s_ndef = 0;
     if (e && *e) snprintf(dir, sizeof dir, "%s", e);
 #ifdef __ANDROID__
-    else snprintf(dir, sizeof dir, "%s/mugen/chars", mvc2_data_dir());
+    else {   /* beside the game first (the game folder, the working directory: an SD card the app may only read, its
+              * data folder then in the app's own storage), else in the data folder */
+        struct stat st;
+        if (stat("data/mugen/chars", &st) == 0 && S_ISDIR(st.st_mode)) snprintf(dir, sizeof dir, "data/mugen/chars");
+        else snprintf(dir, sizeof dir, "%s/mugen/chars", mvc2_data_dir());
+    }
 #else
     else snprintf(dir, sizeof dir, "data/mugen/chars");   /* beside the game, as launcher.ini and the recordings */
 #endif

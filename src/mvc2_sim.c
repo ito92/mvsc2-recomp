@@ -180,7 +180,9 @@ static void aim_at_nearest(void)
             if (q == cur) cd = d;
         }
         if (!best) continue;                                   /* nobody to face: the game's own */
-        if (cd >= 1e9f || bd + SWITCH_MARGIN < cd) cur = best; /* the one chosen is gone, or another is clearly nearer */
+        /* the one chosen is gone, or another is clearly nearer; not while guarding (18, 19): back is away from the one
+         * aimed at, so a guard held stays one when another opponent comes nearer on the other side */
+        if (cd >= 1e9f || (bd + SWITCH_MARGIN < cd && p[F_STATE] != 18 && p[F_STATE] != 19)) cur = best;
         s_aim[s] = cur;
         memcpy(&t2, p + F_TARGET, 4);
         if (s_log && s_aim_was[s] && t2 != s_aim_was[s])   /* the game put another one there since the last frame */

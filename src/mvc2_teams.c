@@ -85,6 +85,54 @@ int mvc2_teams_boss(int sd)
     return 0;
 }
 
+static int s_rand_teams = 1;
+static int s_perm[6] = { 0, 1, 2, 3, 4, 5 };   /* NPL players */
+static int pad_on(int i);
+static int base_player(int sd, int m);
+static int player_of(int sd, int m);
+/* At the character select's start (no picks made yet): the players shuffled, so each picks the fighter they will
+ * play; kept until the next select (a training restart, the fights after). Both sides played by people only
+ * (0x6555F8: the sides in, 1 and 2; 1 alone in Arcade and Score Attack). */
+#define SIDES_IN 0x006555F8u
+static void shuffle_players(void)
+{
+    int list[6], n = 0, sd, m, i, j, seen[6] = { 0 };
+    uint32_t h = 2166136261u;
+    static uint32_t rounds;
+    for (i = 0; i < 6; i++) s_perm[i] = i;
+    {   /* MVC2_RANDOM_PLAYERS=0|1 overrides the menu */
+        static int env = -2;
+        if (env == -2) { const char *e = getenv("MVC2_RANDOM_PLAYERS"); env = e && *e ? atoi(e) > 0 : -1; }
+        if (!(env >= 0 ? env : s_rand_teams) || !s_per_fighter) return;
+    }
+    if ((*GP(SIDES_IN) & 3) != 3) return;   /* a CPU side */
+    for (sd = 0; sd < 2; sd++)
+        for (m = 0; m < s_size[sd]; m++) {
+            int p = base_player(sd, m);
+            if (p >= 0 && p < 6 && !seen[p] && pad_on(p)) { seen[p] = 1; list[n++] = p; }
+        }
+    if (n < 3) return;   /* two players: one on each team as it is */
+    for (i = 0; i < 0x200; i += 4) h = (h ^ *(const uint32_t *)GP(0x006555A0u + (uint32_t)i)) * 16777619u;
+    h ^= ++rounds * 0x9E3779B9u;
+    {
+        int sh[6];
+        memcpy(sh, list, sizeof sh);
+        for (i = n - 1; i > 0; i--) {
+            int t;
+            h = h * 1664525u + 1013904223u;
+            j = (int)((h >> 8) % (uint32_t)(i + 1));
+            t = sh[i]; sh[i] = sh[j]; sh[j] = t;
+        }
+        for (i = 0; i < n; i++) s_perm[list[i]] = sh[i];
+    }
+    fprintf(stderr, "[TEAMS] random player teams:");
+    for (sd = 0; sd < 2; sd++) {
+        fprintf(stderr, sd ? " against" : "");
+        for (m = 0; m < s_size[sd]; m++) if (pad_on(player_of(sd, m))) fprintf(stderr, " P%d", player_of(sd, m) + 1);
+    }
+    fprintf(stderr, "\n");
+}
+
 static void team_sizes(void)
 {
     int sd, m;
@@ -93,6 +141,8 @@ static void team_sizes(void)
         s_fight_size[1] = s_size[1];
         if (s_fight_size[0] < 3 || s_fight_size[1] < 3)
             fprintf(stderr, "[TEAMS] fight: %d v %d\n", s_fight_size[0], s_fight_size[1]);
+        for (sd = 0; sd < 2; sd++)   /* a CPU team after all: as set */
+            for (m = 0; m < 3; m++) if (FPTR(MVC2_FIGHTER_SLOT(sd, m))[0x541]) { int i; for (i = 0; i < 6; i++) s_perm[i] = i; }
     }
     for (sd = 0; sd < 2; sd++)
         for (m = mvc2_teams_boss(sd) ? 3 : s_fight_size[sd]; m < 3; m++) {   /* kept at 0 the whole fight: the game sets health during the intro */
@@ -221,9 +271,21 @@ int mvc2_teams_auto_player(int sd, int m)
     return map[sd][m];
 }
 
-static int player_of(int sd, int m)
+/* Random player teams (the launcher menu, on by default): at each fight's start the players who play it (connected,
+ * on fighters that fight) are shuffled over the places FIGHTER PLAYERS gives them, so the teams come out mixed: 2v2
+ * with four players 1 and 3 against 2 and 4, with three 1 and 3 against 2. Only 1 per fighter, offline, with no
+ * CPU team. The shuffle is drawn from the fighters at the start (the same again in a replay). */
+void mvc2_teams_set_random_players(int on) { s_rand_teams = on != 0; }
+int  mvc2_teams_random_players(void) { return s_rand_teams; }
+
+static int base_player(int sd, int m)
 {
     return s_fighter_pad[sd][m] >= 0 ? s_fighter_pad[sd][m] : mvc2_teams_auto_player(sd, m);
+}
+static int player_of(int sd, int m)
+{
+    int p = base_player(sd, m);
+    return p >= 0 && p < NPL ? s_perm[p] : p;
 }
 
 /* The controller (0-3) that plays team sd's member m: its player's, or, not connected, the first of the team's
@@ -270,6 +332,7 @@ static void select_input(int sd, uint8_t *entry)
 {
     int pad = pad_of(sd, select_member(sd));
     if (pad != s_select_pad[sd]) {
+        if (s_debug) fprintf(stderr, "[TEAMS] select: team %d member %d picked by controller %d%s\n", sd + 1, select_member(sd) + 1, pad + 1, pad_on(pad) ? "" : " (not connected)");
         s_select_pad[sd] = pad;
         s_select_wait_release[sd] = 1;
     }
@@ -576,13 +639,14 @@ static void sim_start(void)
 
 /* A debug savestate's share of this file (mvc2_savestate.c): the fight's frame count and size, per_fighter()'s
  * values. Settings (sizes, controllers) are not in it: they stay as the menu has them. */
-typedef struct { uint32_t fight_frames; int fight_size[2]; } TeamsMatch;
+typedef struct { uint32_t fight_frames; int fight_size[2]; int perm[NPL]; } TeamsMatch;
 uint32_t mvc2_teams_fight_frames(void) { return s_fight_frames; }
 size_t mvc2_teams_state_bytes(void) { return sizeof(TeamsMatch) + sizeof s_pf; }
 void mvc2_teams_state_copy(uint8_t *d)
 {
     TeamsMatch t;
     t.fight_frames = s_fight_frames; t.fight_size[0] = s_fight_size[0]; t.fight_size[1] = s_fight_size[1];
+    memcpy(t.perm, s_perm, sizeof t.perm);
     memcpy(d, &t, sizeof t);
     memcpy(d + sizeof t, &s_pf, sizeof s_pf);
 }
@@ -591,15 +655,18 @@ void mvc2_teams_state_paste(const uint8_t *s)
     TeamsMatch t;
     memcpy(&t, s, sizeof t);
     s_fight_frames = t.fight_frames; s_fight_size[0] = t.fight_size[0]; s_fight_size[1] = t.fight_size[1];
+    memcpy(s_perm, t.perm, sizeof s_perm);
     memcpy(&s_pf, s + sizeof t, sizeof s_pf);
 }
 
 /* The game's pad poll, after the raw entries are filled (mvc2_net_pad_hook), every frame. */
 int mvc2_sim_on(void);   /* mvc2_sim.c */
 
+static volatile int s_game_up;   /* the game's memory is there: its pad poll has run (the overlay reads it) */
 void mvc2_teams_pad_hook(void)
 {
     extern void mvc2_lab_frame(void);
+    s_game_up = 1;
     env_once();
     mvc2_teams_extra_read();   /* players 5 and 6, before the lab's presses */
     mvc2_lab_frame();
@@ -626,7 +693,14 @@ void mvc2_teams_pad_hook(void)
         }
     }
     if (mvc2_net_session()) return;
-    if (mvc2_match_on()) s_fight_frames++; else s_fight_frames = 0;
+    if (mvc2_match_on()) s_fight_frames++;
+    else s_fight_frames = 0;
+    {   /* the character select starts: the players shuffled (random player teams) */
+        static int was;
+        int sel = !s_fight_frames && character_select_on() && !*GP(MVC2_SELECT_PICKS) && !*GP(MVC2_SELECT_PICKS + 1);
+        if (sel && !was) shuffle_players();
+        was = sel;
+    }
     if (s_fight_frames) team_sizes();
     if (s_debug && s_fight_frames) {   /* each change of point, and whether the one leaving was knocked out */
         static int pt[2] = { -1, -1 };
@@ -658,6 +732,60 @@ void mvc2_teams_pad_hook(void)
         s_select_pad[0] = s_select_pad[1] = -1;
         if (s_per_fighter && s_fight_frames) sim_start();
     }
+}
+
+/* The players' tags at a fight's start (the launcher's overlay draws them, mvc2_menu_sdl.c): over each fighter a person
+ * plays (simultaneous: every one on screen; else the points), its player's number, from the intro to a while after
+ * FIGHT!, fading. Screen positions in the game's 640 x 480: x 320 + (fighter x - camera x), y from the ground's row. */
+/* The character select's tags (drawn as the fight's): per side the player picking now (0: none), until the side's
+ * picks are all made. */
+void mvc2_teams_select_tags(int out[2])
+{
+    int sd;
+    out[0] = out[1] = 0;
+    if (!s_game_up || s_fight_frames || !character_select_on() || !s_per_fighter || mvc2_net_session()) return;
+    for (sd = 0; sd < 2; sd++) {
+        int pad = pad_of(sd, select_member(sd));
+        if ((*GP(MVC2_SELECT_PICKS + (uint32_t)sd) & 0x77) == 0x77 || !pad_on(pad)) continue;
+        out[sd] = pad + 1;
+    }
+}
+
+#define TAG_CAM      0x005C9E4Cu
+#define TAG_PHASE    0x005F8EC0u
+#define TAG_SHOW     150            /* frames after FIGHT! (phase 4) */
+#define TAG_FADE     40
+int mvc2_teams_player_tags(float *x, float *y, int *player, int *alpha, int max)
+{
+    static uint32_t fight_at, seen_frames;
+    int n = 0, sd, m, a;
+    float camx, camy;
+    uint8_t phase;
+    if (!s_fight_frames || mvc2_net_session()) { fight_at = 0; return 0; }
+    if (s_fight_frames < seen_frames) fight_at = 0;   /* a new fight */
+    seen_frames = s_fight_frames;
+    phase = *GP(TAG_PHASE);
+    if (phase < 2) return 0;
+    if (phase >= 4 && !fight_at) fight_at = s_fight_frames;
+    if (fight_at && s_fight_frames - fight_at >= TAG_SHOW) return 0;
+    a = fight_at && s_fight_frames - fight_at > TAG_SHOW - TAG_FADE ? (int)(TAG_SHOW - (s_fight_frames - fight_at)) * 255 / TAG_FADE : 255;
+    memcpy(&camx, GP(TAG_CAM), 4); memcpy(&camy, GP(TAG_CAM + 4), 4);
+    for (sd = 0; sd < 2; sd++)
+        for (m = 0; m < 3 && n < max; m++) {
+            const uint8_t *f = FPTR(MVC2_FIGHTER_SLOT(sd, m));
+            float fx, fy;
+            int pad;
+            if (!f[0] || f[0x541] || *(const int32_t *)(f + MVC2_F_HEALTH) <= 0) continue;
+            if (!mvc2_sim_on() && f[MVC2_F_ORDER] != 0) continue;
+            pad = s_per_fighter ? pad_of(sd, m) : sd;
+            if (!pad_on(pad)) continue;
+            memcpy(&fx, f + 0x34, 4); memcpy(&fy, f + 0x38, 4);
+            x[n] = 320.0f + (fx - camx);
+            y[n] = 444.0f + fy + (camy - 95.0f) - 215.0f;
+            player[n] = pad + 1; alpha[n] = a;
+            n++;
+        }
+    return n;
 }
 
 /* Simultaneous fighters (mvc2_sim.c): the controller that plays team sd's member m, -1 for none, or -2 for its

@@ -172,6 +172,26 @@ Edit-Sub 'sub_0009E530' 'mvc2_sim_superfreeze' {
 
 # Desperation mode (src/mvc2_desperation.c): sub_0005FB50 takes a hit's damage (ebx) from the victim's (edi) health at
 # loc_0005FBFC; the attacking side's multiplier is applied to it there.
+# Guarding: sub_0005B0F0 (may this fighter guard, at a hit and on entering guard), sub_0005BCF0 / sub_0005BD90 /
+# sub_0005C080 (back held, away from +0x220: guard) go on only for the point (+0x425 0). In simultaneous mode every
+# fighter on screen guards (mvc2_sim_place: 0 for them).
+Edit-Sub 'sub_0005B0F0' 'sim guard sub_0005B0F0' {
+  param($c)
+  return (Sub1 $c '(loc_0005B108: ;\r?\n)    SET_LO8\(ecx, MEM8\(eax \+ 0x425\)\);' '$1    { extern int mvc2_sim_place(uint32_t); SET_LO8(ecx, mvc2_sim_place(eax)); } /* mvc2: simultaneous fighters, sim guard sub_0005B0F0 */' 'sim guard sub_0005B0F0')
+}
+Edit-Sub 'sub_0005BCF0' 'sim guard sub_0005BCF0' {
+  param($c)
+  return (Sub1 $c '(loc_0005BD1C: ;\r?\n)    SET_LO8\(eax, MEM8\(esi \+ 0x425\)\);' '$1    { extern int mvc2_sim_place(uint32_t); SET_LO8(eax, mvc2_sim_place(esi)); } /* mvc2: simultaneous fighters, sim guard sub_0005BCF0 */' 'sim guard sub_0005BCF0')
+}
+Edit-Sub 'sub_0005BD90' 'sim guard sub_0005BD90' {
+  param($c)
+  return (Sub1 $c '(loc_0005BDBA: ;\r?\n)    SET_LO8\(eax, MEM8\(esi \+ 0x425\)\);' '$1    { extern int mvc2_sim_place(uint32_t); SET_LO8(eax, mvc2_sim_place(esi)); } /* mvc2: simultaneous fighters, sim guard sub_0005BD90 */' 'sim guard sub_0005BD90')
+}
+Edit-Sub 'sub_0005C080' 'sim guard sub_0005C080' {
+  param($c)
+  return (Sub1 $c '(loc_0005C0BD: ;\r?\n)    SET_LO8\(eax, MEM8\(esi \+ 0x425\)\);' '$1    { extern int mvc2_sim_place(uint32_t); SET_LO8(eax, mvc2_sim_place(esi)); } /* mvc2: simultaneous fighters, sim guard sub_0005C080 */' 'sim guard sub_0005C080')
+}
+
 Edit-Sub 'sub_0005FB50' 'mvc2_desperation_damage' {
   param($c)
   return (Sub1 $c '(loc_0005FBFC: ;\r?\n)' ('$1    { extern uint32_t mvc2_desperation_damage(uint32_t, uint32_t); ebx = mvc2_desperation_damage(edi, ebx); } /* mvc2: desperation mode */' + "`n") 'desperation')

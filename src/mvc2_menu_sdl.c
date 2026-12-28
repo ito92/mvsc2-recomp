@@ -39,6 +39,7 @@
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <ctype.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -86,13 +87,13 @@ static _Atomic int s_late, s_pace_reset;
 enum { ITEM_SCALE, ITEM_FSKIP, ITEM_TEAM1, ITEM_TEAM2, ITEM_CONTROLS, ITEM_FIGHTERS, ITEM_PASSIST, ITEM_PTAG, ITEM_INPUTS,
        ITEM_DEBUG, ITEM_RESUME, ITEM_P1, ITEM_P2, ITEM_P3, ITEM_P4, ITEM_UNLOCK, ITEM_GAMEDIR, ITEM_BACK,
        ITEM_F11, ITEM_F12, ITEM_F13, ITEM_F21, ITEM_F22, ITEM_F23, ITEM_TARGET, ITEM_QUIT, ITEM_VSH, ITEM_SIM,
-       ITEM_SSLOT, ITEM_SSAVE, ITEM_SLOAD, ITEM_SREPLAY, ITEM_RECORD, ITEM_P5, ITEM_P6, ITEM_RANDOM, ITEM_MASSIST, ITEM_DESP, ITEM_COUNT };
+       ITEM_SSLOT, ITEM_SSAVE, ITEM_SLOAD, ITEM_SREPLAY, ITEM_RECORD, ITEM_P5, ITEM_P6, ITEM_RANDOM, ITEM_MASSIST, ITEM_DESP, ITEM_RPLAYERS, ITEM_COUNT };
 #define NPLAYERS 6                                /* the toolkit's player ports (xinput_device.c): 4 the game reads, 2 more */
 /* The player a PLAYER n line is for, 0-5, or -1. */
 static int player_item(int it) { return it >= ITEM_P1 && it <= ITEM_P4 ? it - ITEM_P1 : it == ITEM_P5 ? 4 : it == ITEM_P6 ? 5 : -1; }
 enum { PAGE_MAIN, PAGE_INPUTS, PAGE_DEBUG, PAGE_FIGHTERS };
 static const int k_page_main[] = { ITEM_SCALE, ITEM_FSKIP, ITEM_TARGET, ITEM_TEAM1, ITEM_TEAM2, ITEM_CONTROLS, ITEM_FIGHTERS,
-                                   ITEM_SIM, ITEM_DESP, ITEM_PASSIST, ITEM_PTAG, ITEM_INPUTS, ITEM_DEBUG, ITEM_RESUME, ITEM_QUIT };
+                                   ITEM_SIM, ITEM_DESP, ITEM_RPLAYERS, ITEM_PASSIST, ITEM_PTAG, ITEM_INPUTS, ITEM_DEBUG, ITEM_RESUME, ITEM_QUIT };
 static const int k_page_inputs[] = { ITEM_P1, ITEM_P2, ITEM_P3, ITEM_P4, ITEM_P5, ITEM_P6, ITEM_BACK };
 static const int k_page_fighters[] = { ITEM_F11, ITEM_F12, ITEM_F13, ITEM_F21, ITEM_F22, ITEM_F23, ITEM_BACK };
 #ifdef __ANDROID__
@@ -157,6 +158,8 @@ extern void mvc2_random_teams_set(int on);
 int  mvc2_sim_on(void);           /* mvc2_sim.c */
 void mvc2_sim_set(int on);
 void mvc2_desperation_set(int on);
+void mvc2_teams_set_random_players(int on);
+int mvc2_teams_random_players(void);
 int mvc2_desperation_setting(void), mvc2_desperation_on(void);
 extern int xbox_InputBindPad(int port, SDL_JoystickID id);
 extern void xbox_InputSetBinding(int port, const char *identity);
@@ -219,6 +222,7 @@ static void save_settings(void)
                 mvc2_teams_fighter_player(1, 2));
         fprintf(f, "simultaneous=%d\n", mvc2_sim_setting());
         fprintf(f, "desperation=%d\n", mvc2_desperation_setting());
+        fprintf(f, "random_player_teams=%d\n", mvc2_teams_random_players());
         fprintf(f, "record_sessions=%d\n", s_record);
         fprintf(f, "partner_assist=%s\npartner_tag=%s\n", mvc2_teams_button_name(mvc2_teams_partner_button(0)),
                 mvc2_teams_button_name(mvc2_teams_partner_button(1)));
@@ -250,6 +254,7 @@ static void load_settings(void)
         else if (!strncmp(line, "pad_per_fighter=", 16)) pf = atoi(line + 16);
         else if (!strncmp(line, "record_sessions=", 16)) s_record = atoi(line + 16) != 0;   /* read by mvc2_session.c */
         else if (!strncmp(line, "simultaneous=", 13)) mvc2_sim_set(atoi(line + 13) != 0);   /* MVC2_SIM overrides (mvc2_sim.c) */
+        else if (!strncmp(line, "random_player_teams=", 20)) mvc2_teams_set_random_players(atoi(line + 20) != 0);
         else if (!strncmp(line, "desperation=", 12)) mvc2_desperation_set(atoi(line + 12) != 0);   /* MVC2_DESPERATION overrides */
         else if (!strncmp(line, "fighter_players=", 16)) {
             char *q = line + 16;
@@ -451,6 +456,7 @@ static void change(int dir)
     } else if (it == ITEM_CONTROLS) mvc2_teams_set_per_fighter(!mvc2_teams_per_fighter());
     else if (it == ITEM_SIM) mvc2_sim_set(!mvc2_sim_on());
     else if (it == ITEM_DESP) mvc2_desperation_set(!mvc2_desperation_setting());
+    else if (it == ITEM_RPLAYERS) mvc2_teams_set_random_players(!mvc2_teams_random_players());
     else if (it == ITEM_SSLOT) mvc2_savestate_set_slot(mvc2_savestate_slot() + dir);
     else if (it == ITEM_RECORD) s_record = !s_record;
     else if (it == ITEM_PASSIST || it == ITEM_PTAG) {
@@ -722,6 +728,15 @@ static int text(SDL_Renderer *ren, int x, int y, int sc, const char *s, Uint8 r,
 }
 
 static int text_w(const char *s, int sc) { return (int)strlen(s) * 6 * sc - sc; }
+static int text_a(SDL_Renderer *ren, int x, int y, int sc, const char *s, Uint8 r, Uint8 g, Uint8 b, Uint8 a)
+{
+    int w;
+    if (!s_font) return 0;
+    SDL_SetTextureAlphaMod(s_font, a);
+    w = text(ren, x, y, sc, s, r, g, b);
+    SDL_SetTextureAlphaMod(s_font, 255);
+    return w;
+}
 
 static void fill(SDL_Renderer *ren, int x, int y, int w, int h, Uint8 r, Uint8 g, Uint8 b, Uint8 a)
 {
@@ -749,7 +764,7 @@ static const char *item_label(int it)
         "GAME FOLDER", "BACK", "TEAM 1 FIGHTER 1", "TEAM 1 FIGHTER 2", "TEAM 1 FIGHTER 3", "TEAM 2 FIGHTER 1",
         "TEAM 2 FIGHTER 2", "TEAM 2 FIGHTER 3", "TARGET FPS", "QUIT GAME", "VERTEX SHADERS", "SIMULTANEOUS",
         "STATE SLOT", "SAVE STATE", "LOAD STATE", "REPLAY INPUTS", "RECORD SESSIONS", "PLAYER 5", "PLAYER 6",
-        "RANDOM CHARACTERS", "MUGEN ASSIST REC", "DESPERATION" };
+        "RANDOM CHARACTERS", "MUGEN ASSIST REC", "DESPERATION", "RANDOM PLAYER TEAMS" };
     return l[it];
 }
 
@@ -765,6 +780,7 @@ static const char *item_hint(int it)
     case ITEM_F11: case ITEM_F12: case ITEM_F13: case ITEM_F21: case ITEM_F22: case ITEM_F23:
         return "AUTO: PLAYERS IN ORDER, TEAM 1 FIRST (FIGHTER = PICK ORDER).";
     case ITEM_SIM: return "WHOLE TEAM ON SCREEN. PARTNERS NEED 1 PER FIGHTER PLAYERS.";
+    case ITEM_RPLAYERS: return "EACH FIGHT: THE PLAYERS SHUFFLED OVER THE TEAMS. 1 PER FIGHTER, NO CPU TEAM.";
     case ITEM_DESP: return "FEWER STANDING: +50% DAMAGE PER MISSING FIGHTER, SHARED. OFF IN NETPLAY.";
     case ITEM_SSLOT: return "KEYBOARD: F5 SAVE, F6 SLOT, F7 LOAD, F8 REPLAY.";
     case ITEM_SSAVE: return "IN A FIGHT. RECORDS ALL PADS FROM HERE ON.";
@@ -819,6 +835,7 @@ static void item_value(int it, char *buf, size_t n)
     else if (it == ITEM_CONTROLS) snprintf(buf, n, "%s", mvc2_teams_per_fighter() ? "1 PER FIGHTER" : "1 PER TEAM");
     else if (it == ITEM_SIM) snprintf(buf, n, "%s", mvc2_sim_on() ? "ON" : "OFF");
     else if (it == ITEM_DESP) snprintf(buf, n, "%s", mvc2_desperation_on() ? "ON" : "OFF");
+    else if (it == ITEM_RPLAYERS) snprintf(buf, n, "%s", mvc2_teams_random_players() ? "ON" : "OFF");
     else if (it == ITEM_SSLOT) snprintf(buf, n, "%d%s", mvc2_savestate_slot() + 1, mvc2_savestate_used(mvc2_savestate_slot()) ? "" : " (EMPTY)");
     else if (it >= ITEM_SSAVE && it <= ITEM_SREPLAY) snprintf(buf, n, "A");
     else if (it == ITEM_RECORD) snprintf(buf, n, "%s", s_record ? "ON" : "OFF");
@@ -1001,6 +1018,36 @@ static void window_hide(SDL_Window *win)
 }
 #endif
 
+static void menu_shot(SDL_Renderer *ren)
+{
+    {   /* tests: MVC2_SHOT=<path>, and <path>.menu.req made: the window with the overlay (the menu, the tags) to <path>.menu.ppm */
+        static const char *shot;
+        static int checked;
+        char req[1024], out[1024];
+        FILE *f;
+        if (!checked) { checked = 1; shot = getenv("MVC2_SHOT"); }
+        if (shot) {
+            snprintf(req, sizeof req, "%s.menu.req", shot);
+            if ((f = fopen(req, "rb")) != NULL) {
+                int w = 0, h = 0, k;
+                uint8_t *px;
+                char name[64] = "";
+                if (!fgets(name, sizeof name, f)) name[0] = 0;   /* a name in it: <path>.<name>.menu.ppm */
+                for (k = 0; name[k]; k++) if (!(isalnum((unsigned char)name[k]) || name[k] == '_')) { name[k] = 0; break; }
+                fclose(f);
+                remove(req);
+                SDL_GetRendererOutputSize(ren, &w, &h);
+                px = w > 0 && h > 0 ? (uint8_t *)malloc((size_t)w * (size_t)h * 3) : NULL;
+                if (px && SDL_RenderReadPixels(ren, NULL, SDL_PIXELFORMAT_RGB24, px, w * 3) == 0) {
+                    snprintf(out, sizeof out, "%s%s%s.menu.ppm", shot, name[0] ? "." : "", name);
+                    if ((f = fopen(out, "wb")) != NULL) { fprintf(f, "P6\n%d %d\n255\n", w, h); fwrite(px, 3, (size_t)w * (size_t)h, f); fclose(f); }
+                }
+                free(px);
+            }
+        }
+    }
+}
+
 /* Every pass of the window's loop; ren is NULL on a pass that does not draw. Nonzero while the menu is up. */
 static int overlay_hook(SDL_Renderer *ren, SDL_Window *win)
 {
@@ -1020,6 +1067,47 @@ static int overlay_hook(SDL_Renderer *ren, SDL_Window *win)
         if (s_axis_y) move(s_axis_y); else change(s_axis_x);
         s_axis_next = now + 140;
     }
+    if (ren && !s_open) {   /* the players' tags at a fight's start (mvc2_teams.c) */
+        extern int mvc2_teams_player_tags(float *x, float *y, int *player, int *alpha, int max);
+        extern void mvc2_teams_select_tags(int out[2]);
+        static const uint8_t col[6][3] = { { 255, 70, 70 }, { 70, 150, 255 }, { 255, 215, 50 }, { 70, 225, 110 },
+                                           { 255, 150, 40 }, { 200, 110, 255 } };
+        float tx[6], ty[6];
+        int tp[6], ta[6], nt = mvc2_teams_player_tags(tx, ty, tp, ta, 6), i;
+        int sel[2];
+        mvc2_teams_select_tags(sel);
+        for (i = 0; i < 2; i++) {   /* the character select: who picks now, over each side's column */
+            char t[8];
+            int w, x0;
+            const uint8_t *c;
+            if (!sel[i]) continue;
+            c = col[(sel[i] - 1) % 6];
+            snprintf(t, sizeof t, "P%d", sel[i]);
+            make_font(ren);
+            SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
+            w = text_w(t, 4);
+            x0 = i ? 640 - 70 - w / 2 : 70 - w / 2;
+            fill(ren, x0 - 5, 30, w + 10, 38, 0, 0, 0, 170);
+            text(ren, x0, 35, 4, t, c[0], c[1], c[2]);
+        }
+        if (nt > 0) {
+            make_font(ren);
+            SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
+            for (i = 0; i < nt; i++) {
+                char t[8];
+                int w, x0, y0;
+                const uint8_t *c = col[(tp[i] - 1) % 6];
+                snprintf(t, sizeof t, "P%d", tp[i]);
+                w = text_w(t, 3);
+                x0 = (int)tx[i] - w / 2; y0 = (int)ty[i] - 12;
+                if (x0 < 2) x0 = 2;
+                if (x0 > 638 - w) x0 = 638 - w;
+                if (y0 < 24) y0 = 24;
+                fill(ren, x0 - 4, y0 - 3, w + 8, 27, 0, 0, 0, (uint8_t)(ta[i] * 150 / 255));
+                text_a(ren, x0, y0, 3, t, c[0], c[1], c[2], (uint8_t)ta[i]);
+            }
+        }
+    }
     if (ren && !s_open) {   /* a session being recorded: its frame number, to say where a bug is (mvc2_session.c) */
         extern int mvc2_session_frame(void);
         int f = mvc2_session_frame();
@@ -1032,32 +1120,7 @@ static int overlay_hook(SDL_Renderer *ren, SDL_Window *win)
             text(ren, 4, 3, 2, t, 200, 230, 255);
         }
     }
-    if (s_open && ren) {
-        draw(ren);
-        {   /* tests: MVC2_SHOT=<path>, and <path>.menu.req made: the window with the menu to <path>.menu.ppm */
-            static const char *shot;
-            static int checked;
-            char req[1024], out[1024];
-            FILE *f;
-            if (!checked) { checked = 1; shot = getenv("MVC2_SHOT"); }
-            if (shot) {
-                snprintf(req, sizeof req, "%s.menu.req", shot);
-                if ((f = fopen(req, "rb")) != NULL) {
-                    int w = 0, h = 0;
-                    uint8_t *px;
-                    fclose(f);
-                    remove(req);
-                    SDL_GetRendererOutputSize(ren, &w, &h);
-                    px = w > 0 && h > 0 ? (uint8_t *)malloc((size_t)w * (size_t)h * 3) : NULL;
-                    if (px && SDL_RenderReadPixels(ren, NULL, SDL_PIXELFORMAT_RGB24, px, w * 3) == 0) {
-                        snprintf(out, sizeof out, "%s.menu.ppm", shot);
-                        if ((f = fopen(out, "wb")) != NULL) { fprintf(f, "P6\n%d %d\n255\n", w, h); fwrite(px, 3, (size_t)w * (size_t)h, f); fclose(f); }
-                    }
-                    free(px);
-                }
-            }
-        }
-    }
+    if (s_open && ren) draw(ren);
     else if (ren && (int32_t)(atomic_load(&s_notice_until) - now) > 0) {
         char t[48];
         memcpy(t, s_notice, sizeof t);
@@ -1067,6 +1130,7 @@ static int overlay_hook(SDL_Renderer *ren, SDL_Window *win)
         fill(ren, 4, 22, text_w(t, 2) + 8, 22, 0, 0, 0, 170);
         text(ren, 8, 26, 2, t, 255, 230, 90);
     }
+    if (ren) menu_shot(ren);   /* with the overlay, menu or not */
     return s_open || s_start_held;
 }
 

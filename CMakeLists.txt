@@ -212,6 +212,8 @@ else()
         set_target_properties(${PROJECT_NAME} PROPERTIES OUTPUT_NAME main)
         target_link_libraries(${PROJECT_NAME} PRIVATE SDL2::SDL2 GLESv3 EGL android log)
         target_link_options(${PROJECT_NAME} PRIVATE -Wl,--no-undefined)   # every import must exist at minSdk
+        # MUGEN characters' sounds go into the game's own audio queue (src/mvc2_mugen_audio.c): Android's SDL opens one device
+        target_link_options(${PROJECT_NAME} PRIVATE -Wl,--wrap=xa2_submit_samples)
     else()
         add_executable(${PROJECT_NAME}
             ${GAME_SOURCES}

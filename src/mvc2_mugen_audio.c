@@ -34,12 +34,9 @@ static Conv s_cache[NCACHE];
 static int s_ncache;
 static Voice s_v[NVOICE];
 
-static void mix(void *u, Uint8 *out, int bytes)
+static void mix_add(int16_t *o, int n)
 {
-    int16_t *o = (int16_t *)out;
-    int n = bytes / 4, i, k;
-    (void)u;
-    memset(out, 0, (size_t)bytes);
+    int i, k;
     for (k = 0; k < NVOICE; k++) {
         Voice *v = &s_v[k];
         if (!v->c) continue;
@@ -50,6 +47,40 @@ static void mix(void *u, Uint8 *out, int bytes)
         }
         if (v->pos >= v->c->frames) v->c = NULL;
     }
+}
+
+#ifdef __ANDROID__
+/* Android's SDL opens one audio device, the game's (the toolkit's push queue, apu_sdl2.c): the voices are mixed into
+ * each period the game queues there (CMakeLists.txt links xa2_submit_samples through this: 48 kHz s16 stereo). */
+static SDL_mutex *s_mx;
+static int s_mx_ok;
+static void lock_voices(void) { if (s_mx) SDL_LockMutex(s_mx); }
+static void unlock_voices(void) { if (s_mx) SDL_UnlockMutex(s_mx); }
+int __real_xa2_submit_samples(const int16_t *samples, int num_samples);
+int __wrap_xa2_submit_samples(const int16_t *samples, int num_samples)
+{
+    static int16_t buf[4096 * 2];
+    int k, any = 0;
+    if (!s_mx_ok || num_samples <= 0 || num_samples > 4096) return __real_xa2_submit_samples(samples, num_samples);
+    lock_voices();
+    for (k = 0; k < NVOICE; k++) if (s_v[k].c) { any = 1; break; }
+    if (any) { memcpy(buf, samples, (size_t)num_samples * 4); mix_add(buf, num_samples); }
+    unlock_voices();
+    return __real_xa2_submit_samples(any ? buf : samples, num_samples);
+}
+static int open_dev(void)
+{
+    if (!s_mx_ok) { s_mx = SDL_CreateMutex(); s_mx_ok = s_mx != NULL; }
+    return s_mx_ok;
+}
+#else
+static void lock_voices(void) { SDL_LockAudioDevice(s_dev); }
+static void unlock_voices(void) { SDL_UnlockAudioDevice(s_dev); }
+static void mix(void *u, Uint8 *out, int bytes)
+{
+    (void)u;
+    memset(out, 0, (size_t)bytes);
+    mix_add((int16_t *)out, bytes / 4);
 }
 
 static int open_dev(void)
@@ -65,6 +96,7 @@ static int open_dev(void)
     SDL_PauseAudioDevice(s_dev, 0);
     return 1;
 }
+#endif
 
 static const Conv *convert(const MugenSound *s)
 {
@@ -109,7 +141,7 @@ void mvc2_mugen_sound(const void *owner, const MugenSound *s, int channel, int v
     }
     if (gain < 0) gain = 0;
     if (gain > 400) gain = 400;
-    SDL_LockAudioDevice(s_dev);
+    lock_voices();
     if (channel >= 0)
         for (k = 0; k < NVOICE; k++) if (s_v[k].c && s_v[k].owner == owner && s_v[k].channel == channel) { pick = k; break; }
     if (pick < 0) for (k = 0; k < NVOICE; k++) if (!s_v[k].c) { pick = k; break; }
@@ -118,15 +150,19 @@ void mvc2_mugen_sound(const void *owner, const MugenSound *s, int channel, int v
         for (k = 0; k < NVOICE; k++) { uint32_t left = s_v[k].c->frames - s_v[k].pos; if (left < best) { best = left; pick = k; } }
     }
     s_v[pick].c = c; s_v[pick].pos = 0; s_v[pick].owner = owner; s_v[pick].channel = channel; s_v[pick].gain = gain;
-    SDL_UnlockAudioDevice(s_dev);
+    unlock_voices();
 }
 
 void mvc2_mugen_sound_stop_all(void)
 {
     int k;
+#ifdef __ANDROID__
+    if (!s_mx_ok) return;
+#else
     if (!s_dev) return;
-    SDL_LockAudioDevice(s_dev);
+#endif
+    lock_voices();
     for (k = 0; k < NVOICE; k++) s_v[k].c = NULL;
-    SDL_UnlockAudioDevice(s_dev);
+    unlock_voices();
 }
 #endif

@@ -60,13 +60,15 @@ void mvc2_teams_set_partner_button(int which, int i);
 int mvc2_sim_setting(void);
 void mvc2_sim_set(int on);
 void mvc2_desperation_set(int on);
+void mvc2_teams_set_random_players(int on);
+int mvc2_teams_random_players(void);
 int mvc2_desperation_setting(void);
 int mvc2_unlocks_active(void);
 void mvc2_unlocks_force(int on);
 void mvc2_unlocks_live(int on);
 
 typedef struct {
-    int32_t t1, t2, per_fighter, player[6], sim, button[2], unlock;   /* unlock: bit 0 unlock all, bit 1 random characters, bit 2 desperation */
+    int32_t t1, t2, per_fighter, player[6], sim, button[2], unlock;   /* unlock: bit 0 unlock all, bit 1 random characters, bit 2 desperation, bit 3 random player teams */
 } Settings;
 int mvc2_random_teams(void);
 void mvc2_random_teams_set(int on);
@@ -114,7 +116,7 @@ static void settings_now(Settings *s)
     s->sim = mvc2_sim_setting();
     s->button[0] = mvc2_teams_partner_button(0);
     s->button[1] = mvc2_teams_partner_button(1);
-    s->unlock = (mvc2_unlocks_active() ? 1 : 0) | (mvc2_random_teams() ? 2 : 0) | (mvc2_desperation_setting() ? 4 : 0);
+    s->unlock = (mvc2_unlocks_active() ? 1 : 0) | (mvc2_random_teams() ? 2 : 0) | (mvc2_desperation_setting() ? 4 : 0) | (mvc2_teams_random_players() ? 8 : 0);
 }
 
 static void settings_apply(const Settings *s)
@@ -129,6 +131,7 @@ static void settings_apply(const Settings *s)
     if ((s->unlock & 1) != (mvc2_unlocks_active() != 0)) mvc2_unlocks_live(s->unlock & 1);
     mvc2_random_teams_set(s->unlock >> 1 & 1);
     mvc2_desperation_set(s->unlock >> 2 & 1);   /* older recordings: off, as they were played */
+    mvc2_teams_set_random_players(s->unlock >> 3 & 1);
 }
 
 static const char *data_dir(void)
